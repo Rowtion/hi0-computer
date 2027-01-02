@@ -59,7 +59,7 @@ export function formatImDisplayMessageText(
     .replace(CJK_AFTER_PUNCT_WS_RE, '$1');
 }
 
-export interface Hi0ImLinkedArtifactInfo {
+interface Hi0ImLinkedArtifactInfo {
   sessionId: string;
   artifactId: string;
   title: string;

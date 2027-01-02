@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useI18n } from '../i18n';
 import './modal-suspense-fallback.css';
 
-export const MODAL_SUSPENSE_DELAY_MS = 150;
+const MODAL_SUSPENSE_DELAY_MS = 150;
 
 export interface ModalSuspenseFallbackProps {
   /** 'modal' renders a centered non-blocking floating pill; 'inline' fills its container; 'fullscreen' paints an immediate opaque canvas backdrop with a delayed pill. */

@@ -4,8 +4,7 @@ import { LazyMotion, MotionConfig } from 'motion/react';
 import { resolveFusionRoute } from '@hi0/protocol';
 import './styles/global.css';
 import './console.css';
-import './security/handoff.css';
-import { App } from './App';
+import './managed-agent/managed-stage.css';
 import { ZeroSpiritOrb } from './managed-agent/ZeroSpiritOrb';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { getLocale, I18nProvider } from './i18n';
@@ -20,27 +19,9 @@ const StandaloneArtifactViewer = lazy(() =>
   })),
 );
 
-const Hi0CraftLab = lazy(() =>
-  import('./components/Hi0CraftLab').then((m) => ({
-    default: m.Hi0CraftLab,
-  })),
-);
-
 const FusionOrbApp = lazy(() =>
   import('./fusion/FusionOrbApp').then((m) => ({
     default: m.FusionOrbApp,
-  })),
-);
-
-const FusionBrowserApp = lazy(() =>
-  import('./fusion/FusionBrowserApp').then((m) => ({
-    default: m.FusionBrowserApp,
-  })),
-);
-
-const FusionWaylandApp = lazy(() =>
-  import('./fusion/FusionWaylandApp').then((m) => ({
-    default: m.FusionWaylandApp,
   })),
 );
 
@@ -69,16 +50,6 @@ function getStandaloneArtifactIdFromLocation(): string | null {
     return /^[a-z2-7]{26}$/.test(raw) ? raw : null;
   } catch {
     return null;
-  }
-}
-
-function isCraftLabLocation(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    const raw = new URLSearchParams(window.location.search).get('lab')?.trim().toLowerCase();
-    return raw === 'cursor' || raw === 'capsule' || raw === 'ui';
-  } catch {
-    return false;
   }
 }
 
@@ -124,10 +95,9 @@ const fusionRoute =
   !standaloneArtifactId && typeof window !== 'undefined'
     ? resolveFusionRoute(window.location.search)
     : null;
-const showCraftLab = !standaloneArtifactId && !fusionRoute && isCraftLabLocation();
 
-if (typeof document !== 'undefined' && fusionRoute) {
-  document.documentElement.dataset.hi0Fusion = fusionRoute.mode;
+if (typeof document !== 'undefined' && !standaloneArtifactId) {
+  document.documentElement.dataset.hi0Fusion = fusionRoute?.mode ?? 'computer';
 }
 
 createRoot(document.getElementById('root')!).render(
@@ -149,18 +119,6 @@ createRoot(document.getElementById('root')!).render(
                       OrbComponent={ZeroSpiritOrb}
                     />
                   </Suspense>
-                ) : fusionRoute?.mode === 'browser' ? (
-                  <Suspense fallback={null}>
-                    <FusionBrowserApp />
-                  </Suspense>
-                ) : fusionRoute?.mode === 'wayland' ? (
-                  <Suspense fallback={null}>
-                    <FusionWaylandApp surfaceKey={fusionRoute.surfaceKey} />
-                  </Suspense>
-                ) : fusionRoute?.mode === 'computer' ? (
-                  <Suspense fallback={null}>
-                    <FusionComputerApp />
-                  </Suspense>
                 ) : fusionRoute?.mode === 'panel' ? (
                   <Suspense fallback={null}>
                     <FusionPanelApp initialTab={fusionRoute.tab} />
@@ -169,12 +127,10 @@ createRoot(document.getElementById('root')!).render(
                   <Suspense fallback={null}>
                     <FusionSettingsApp />
                   </Suspense>
-                ) : showCraftLab ? (
-                  <Suspense fallback={null}>
-                    <Hi0CraftLab />
-                  </Suspense>
                 ) : (
-                  <App />
+                  <Suspense fallback={null}>
+                    <FusionComputerApp />
+                  </Suspense>
                 )}
               </ActionFeedbackProvider>
             </LiveAnnouncerProvider>

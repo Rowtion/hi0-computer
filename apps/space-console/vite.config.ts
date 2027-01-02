@@ -53,13 +53,13 @@ function isSharedCoreModule(normalized: string, id: string, meta: { getModuleInf
     return isStaticallyReachableFromEntry(id, meta.getModuleInfo, staticReachabilityCache);
   }
   return (
-    /\/src\/managed-agent\/(types|orb-style|live-subtitle-style|hi0-ui-compiler-registry|spatial-deliverable-store|workspace-attachments|live-voice-preferences|live-voice-bridge-registry|live-audio-preunlock|spirit-orb-geometry)\.ts$/.test(
+    /\/src\/managed-agent\/(types|orb-style|live-subtitle-style|hi0-ui-compiler-registry|spatial-deliverable-store|live-voice-preferences|live-audio-preunlock|spirit-orb-geometry)\.ts$/.test(
       normalized,
     ) ||
-    /\/src\/lib\/(escape-stack|keyboard-shortcut-guard|agent-cursor-style|hub-auth|hub-mutation|host-platform|lazy-with-reload|action-feedback|clipboard|activity-summary|human-copy-utils|human-copy|space-upload|webgl-utils|error-format|hub-response|use-in-app-updater|use-document-theme|pointer-session)\.(ts|tsx)$/.test(
+    /\/src\/lib\/(escape-stack|agent-cursor-style|hub-auth|hub-mutation|host-platform|lazy-with-reload|action-feedback|clipboard|activity-summary|human-copy-utils|human-copy|space-upload|webgl-utils|error-format|hub-response|use-in-app-updater|use-document-theme|pointer-session)\.(ts|tsx)$/.test(
       normalized,
     ) ||
-    /\/src\/stores\/(approvals-store|hub-status-store|mcp-clients-store)\.ts$/.test(normalized) ||
+    /\/src\/stores\/(hub-status-store|mcp-clients-store)\.ts$/.test(normalized) ||
     /\/src\/(wallpapers|app-catalog|window-layout|ui\/live-announcer|onboarding\/voice-bootstrap-state|onboarding\/ai-agents|artifacts\/artifact-url-helpers|agent-island\/needs-you-count|settings\/diagnostics-links)\.(ts|tsx)$/.test(
       normalized,
     )
@@ -84,10 +84,10 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
     }
     if (
       /\/src\/(ui|components\/arc)\//.test(normalized) ||
-      /\/src\/components\/(SystemWindow\.tsx|system-window\.css|TechnicalDetailsDisclosure\.tsx|technical-details\.css)$/.test(
+      /\/src\/components\/(TechnicalDetailsDisclosure\.tsx|technical-details\.css)$/.test(
         normalized,
       ) ||
-      /\/src\/agent-island\/(MotionPrimitives\.tsx|motion-primitives\.css|NeedsYouTray\.tsx|DesktopToastLayer\.tsx|dynamic-island-morph\.css)$/.test(
+      /\/src\/agent-island\/(MotionPrimitives\.tsx|motion-primitives\.css|NeedsYouTray\.tsx|dynamic-island-morph\.css)$/.test(
         normalized,
       ) ||
       /\/src\/managed-agent\/ManagedQuestionCard\.tsx$/.test(normalized)
@@ -95,7 +95,7 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
       return 'vendor-ui';
     }
     if (
-      /\/src\/managed-agent\/(SpiritOrbDock|ZeroSpiritOrb)\.(ts|tsx)$/.test(
+      /\/src\/managed-agent\/(ZeroSpiritOrb\.tsx|managed-stage\.css)$/.test(
         normalized,
       )
     ) {

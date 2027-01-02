@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import { t } from '../i18n';
 import {
   appendViewerTokenToUrl,
@@ -106,7 +106,7 @@ interface ManagedAgentStreamingSnapshot {
   sidecarBySession: Readonly<Record<string, readonly ManagedSidecarStreamEntry[]>>;
 }
 
-export type ManagedHistorySearchErrorKind = 'unauthorized' | 'network' | 'request_failed';
+type ManagedHistorySearchErrorKind = 'unauthorized' | 'network' | 'request_failed';
 
 type ManagedHistorySearchResult =
   | {
@@ -805,13 +805,6 @@ export function resetManagedAgentStoreForTest(): void {
   emitListeners(progressListeners);
 }
 
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
 export function subscribeManagedAgentShell(listener: () => void): () => void {
   shellListeners.add(listener);
   return () => {
@@ -1328,7 +1321,7 @@ export async function selectManagedSession(
   return fetchManagedSessionDetail(id, opts?.fetchImpl);
 }
 
-export async function searchManagedHistory(
+async function searchManagedHistory(
   query: string,
   opts?: {
     limit?: number;
@@ -3399,87 +3392,6 @@ export function useManagedSessionStreaming(
   );
 }
 
-/**
- * Low-churn multi-session live progress subscription for `App.tsx` / `Hi0ActivityApp` / `AgentPointerOverlay`:
- * tracks ALL concurrently running sessions and only changes reference when a new tool starts/ends
- * or a new bold `**Heading**` appears in `streaming.thought` (skipping per-token `text.delta` churn).
- */
-export function useManagedRunningSessionsLiveProgress(
-  sessionIds: readonly string[],
-): Readonly<Record<string, ManagedStreamingTurnState>> | undefined {
-  const key = sessionIds.join(',');
-  const stableIds = useMemo(
-    () => (key ? key.split(',').filter(Boolean) : []),
-    [key],
-  );
-  const cacheRef = useRef<{
-    sig: string;
-    value: Readonly<Record<string, ManagedStreamingTurnState>> | undefined;
-  }>({
-    sig: '',
-    value: undefined,
-  });
-
-  const getSnapshot = useCallback((): Readonly<Record<string, ManagedStreamingTurnState>> | undefined => {
-    if (stableIds.length === 0) {
-      if (cacheRef.current.sig !== '') {
-        cacheRef.current = { sig: '', value: undefined };
-      }
-      return undefined;
-    }
-
-    let sig = '';
-    for (const sid of stableIds) {
-      const entrySig = progressSnapshot.sigBySession[sid];
-      if (entrySig === undefined) continue;
-      sig = sig ? `${sig};;${sid}=${entrySig}` : `${sid}=${entrySig}`;
-    }
-
-    if (cacheRef.current.sig === sig) {
-      return cacheRef.current.value;
-    }
-
-    if (!sig) {
-      cacheRef.current = { sig: '', value: undefined };
-      return undefined;
-    }
-
-    const nextMap: Record<string, ManagedStreamingTurnState> = {};
-    for (const sid of stableIds) {
-      const entry = progressSnapshot.bySession[sid];
-      if (entry) {
-        nextMap[sid] = entry;
-      }
-    }
-
-    cacheRef.current = { sig, value: nextMap };
-    return nextMap;
-  }, [stableIds]);
-
-  return useSyncExternalStore(
-    stableIds.length > 0 ? subscribeManagedAgentProgress : noopSubscribe,
-    getSnapshot,
-    getSnapshot,
-  );
-}
-
-/**
- * Subscribe ONLY to tool traces for a single session via the store-level progress channel.
- * Skips notifications on `text.delta`, `sidecar.delta`, and non-tool `thought.delta` ticks,
- * and preserves the exact `tools` array reference across thought-heading changes.
- */
-export function useManagedSessionTools(sessionId: string | null): readonly ManagedToolTrace[] {
-  const getSnapshot = useCallback(
-    () => (sessionId ? progressSnapshot.bySession[sessionId]?.tools ?? EMPTY_MANAGED_TOOLS : EMPTY_MANAGED_TOOLS),
-    [sessionId],
-  );
-  return useSyncExternalStore(
-    sessionId ? subscribeManagedAgentProgress : noopSubscribe,
-    getSnapshot,
-    getSnapshot,
-  );
-}
-
 export function useManagedSessionThought(sessionId: string | null): string | null {
   const getSnapshot = useCallback(
     () => (sessionId ? streamingSnapshot.streamingBySession[sessionId]?.thought ?? null : null),
@@ -3490,73 +3402,4 @@ export function useManagedSessionThought(sessionId: string | null): string | nul
     getSnapshot,
     getSnapshot,
   );
-}
-
-export function useManagedSessionSidecar(
-  sessionId: string | null,
-): readonly ManagedSidecarStreamEntry[] | null {
-  const getSnapshot = useCallback(
-    () => (sessionId ? streamingSnapshot.sidecarBySession[sessionId] ?? null : null),
-    [sessionId],
-  );
-  return useSyncExternalStore(
-    sessionId ? subscribeManagedAgentStreaming : noopSubscribe,
-    getSnapshot,
-    getSnapshot,
-  );
-}
-
-export function useManagedAgent(enabled = true) {
-  const snap = useSyncExternalStore(subscribe, getManagedAgentSnapshot, getManagedAgentSnapshot);
-
-  useEffect(() => {
-    if (!enabled) return;
-    return acquireLease();
-  }, [enabled]);
-
-  return useMemo(() => {
-    const selectedSession =
-      (snap.selectedSessionId
-        ? snap.sessionDetails[snap.selectedSessionId] ??
-          snap.sessions.find((s) => s.id === snap.selectedSessionId)
-        : null) ?? null;
-
-    const stageSession =
-      (snap.stageSessionId
-        ? snap.sessionDetails[snap.stageSessionId] ??
-          snap.sessions.find((s) => s.id === snap.stageSessionId)
-        : null) ?? null;
-
-    const stageStreaming = snap.stageSessionId
-      ? snap.streamingBySession[snap.stageSessionId] ?? null
-      : null;
-
-    const stageHeartbeat = snap.stageSessionId
-      ? snap.heartbeatsBySession[snap.stageSessionId] ?? null
-      : null;
-
-    const stageSidecar = snap.stageSessionId
-      ? snap.sidecarBySession[snap.stageSessionId] ?? null
-      : null;
-
-    const stageVisible = Boolean(
-      stageSession &&
-        (stageSession.status === 'running' ||
-          stageSession.status === 'waiting_question' ||
-          stageSession.status === 'waiting_human' ||
-          snap.stageDismissedUpdatedAt === null ||
-          stageSession.updatedAt > snap.stageDismissedUpdatedAt),
-    );
-
-    return {
-      ...snap,
-      selectedSession,
-      stageSession,
-      stageStreaming,
-      stageHeartbeat,
-      stageSidecar,
-      stageVisible,
-      ...MANAGED_AGENT_ACTIONS,
-    };
-  }, [snap]);
 }

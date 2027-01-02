@@ -5,21 +5,7 @@ import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import {
-  DEFAULT_LOCALE,
-  SUPPORTED_LOCALES,
-  applyHostSuggestedLocale,
-  formatDuration,
-  formatNumber,
-  getLocale,
-  loadI18nNamespace,
-  normalizeLocale,
-  setLocale,
-  shouldApplyHostSuggestedLocale,
-  t,
-  tp,
-  type LocaleId,
-} from '../src/i18n';
+import { DEFAULT_LOCALE, SUPPORTED_LOCALES, formatDuration, formatNumber, getLocale, loadI18nNamespace, normalizeLocale, setLocale, t, tp, type LocaleId } from '../src/i18n';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const LOCALES_DIR = join(__dirname, '../src/i18n/locales');
@@ -32,11 +18,6 @@ const PLURAL_SUFFIX_RE = /_(zero|one|two|few|many|other)$/;
 // Explicit allowlist of keys whose zh-Hans value is intentionally identical to en
 // (brand names, model identifiers, numeric/format placeholders, or protocol tokens).
 const IDENTICAL_ZH_EN_ALLOWLIST = new Set<string>([
-  // core: step counters and brand badges
-  'onboarding.os.stepBadge1',
-  'onboarding.os.stepBadge2of2',
-  'onboarding.os.stepBadge3of3',
-  'onboarding.os.geminiGuideBadge',
   // desktop: pure variable templates, brand/app/model names
   'activity.tool.pointerCoords',
   'activity.tool.pointerAction',
@@ -83,8 +64,6 @@ const IDENTICAL_ZH_EN_ALLOWLIST = new Set<string>([
   'settings.connectors.telegram.sectionTitle',
   'settings.connectors.telegram.tokenPlaceholder',
   'settings.connectors.telegram.allowlistPlaceholder',
-  // apps: brand role name
-  'activity.managed.roleAssistant',
   // artifacts: version template
   'artifact.versionLabel',
 ]);
@@ -190,17 +169,17 @@ test('runtime setLocale switches between zh-Hans and en cleanly', async () => {
       const active = await setLocale(id, { persist: false });
       assert.equal(active, id);
       assert.equal(getLocale(), id);
-      const welcome = t('onboarding.os.hIdle');
-      assert.ok(welcome.length > 0 && welcome !== 'onboarding.os.hIdle');
+      const closeLabel = t('common.close');
+      assert.ok(closeLabel.length > 0 && closeLabel !== 'common.close');
     }
 
     await setLocale('en', { persist: false });
-    assert.equal(t('common.save'), 'Save');
-    assert.equal(t('onboarding.os.ctaStart'), 'Download & Set Up');
-    assert.ok(tp('common.save', 1).length > 0);
+    assert.equal(t('common.close'), 'Close');
+    assert.equal(t('common.cancel'), 'Cancel');
+    assert.ok(tp('common.close', 1).length > 0);
 
     await setLocale('zh-Hans', { persist: false });
-    assert.equal(t('common.save'), '保存');
+    assert.equal(t('common.close'), '关闭');
 
     // Unsupported persisted locale gracefully falls back to DEFAULT_LOCALE ('en')
     const fallback = await setLocale('ja', { persist: false });
@@ -267,14 +246,14 @@ test('formatMcpToolName localizes active MCP tools directly and removed Studio/c
     assert.equal(removedSettingsKey in zhSettings, false);
     assert.equal(removedSettingsKey in enSettings, false);
   }
-  assert.ok('settings.wallpaper.curatedSection' in zhSettings && 'settings.wallpaper.curatedSection' in enSettings);
+  assert.ok('settings.mcp.status.connected' in zhSettings && 'settings.mcp.status.connected' in enSettings);
 
   const zhDesktop = readNamespace('zh-Hans', 'desktop');
   const enDesktop = readNamespace('en', 'desktop');
   assert.equal('desktop.launcher.noMatchDesc' in zhDesktop, false);
   assert.equal('desktop.launcher.noMatchDesc' in enDesktop, false);
-  assert.ok('space.switchError' in zhDesktop && 'space.switchError' in enDesktop);
-  assert.ok('security.handoff.doneResume' in zhDesktop && 'security.handoff.doneResume' in enDesktop);
+  assert.ok('catalog.app.files' in zhDesktop && 'catalog.app.files' in enDesktop);
+  assert.ok('catalog.app.terminal' in zhDesktop && 'catalog.app.terminal' in enDesktop);
   for (const removedKey of [
     'catalog.app.store',
     'catalog.app.canvas',
@@ -289,105 +268,6 @@ test('formatMcpToolName localizes active MCP tools directly and removed Studio/c
     assert.equal(removedKey in zhDesktop, false, `zh-Hans/desktop.json should not contain removed key ${removedKey}`);
     assert.equal(removedKey in enDesktop, false, `en/desktop.json should not contain removed key ${removedKey}`);
   }
-});
-
-test('MCP sidebar host locale hints never override saved/Hub-persisted locales or Chinese browser defaults', async () => {
-  // 1. Saved localStorage or Hub-persisted locale always wins over IDE host context hints
-  assert.equal(
-    shouldApplyHostSuggestedLocale({
-      suggestedLocale: 'en-US',
-      hasStoredLocale: true,
-      hasHubPersistedLocale: false,
-      browserLocale: 'en',
-    }),
-    null,
-  );
-  assert.equal(
-    shouldApplyHostSuggestedLocale({
-      suggestedLocale: 'en',
-      hasStoredLocale: false,
-      hasHubPersistedLocale: true,
-      browserLocale: 'en',
-    }),
-    null,
-  );
-  assert.equal(
-    shouldApplyHostSuggestedLocale({
-      suggestedLocale: 'zh-CN',
-      hasStoredLocale: true,
-      hasHubPersistedLocale: true,
-      browserLocale: 'zh-Hans',
-    }),
-    null,
-  );
-
-  // 2. Chinese browser/OS without saved preference must not be clobbered by English-only IDE fallback
-  assert.equal(
-    shouldApplyHostSuggestedLocale({
-      suggestedLocale: 'en',
-      hasStoredLocale: false,
-      hasHubPersistedLocale: false,
-      browserLocale: 'zh-Hans',
-    }),
-    null,
-  );
-
-  // 3. Fresh English browser with explicit Chinese host hint adopts zh-Hans cleanly
-  assert.equal(
-    shouldApplyHostSuggestedLocale({
-      suggestedLocale: 'zh-CN',
-      hasStoredLocale: false,
-      hasHubPersistedLocale: false,
-      browserLocale: 'en',
-    }),
-    'zh-Hans',
-  );
-
-  // 4. Runtime applyHostSuggestedLocale respects stored locale and never writes to localStorage
-  const originalLocale = getLocale();
-  const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
-  const storage = new Map<string, string>();
-  try {
-    Object.defineProperty(globalThis, 'window', {
-      value: {
-        localStorage: {
-          getItem: (k: string) => storage.get(k) ?? null,
-          setItem: (k: string, v: string) => {
-            storage.set(k, v);
-          },
-          removeItem: (k: string) => {
-            storage.delete(k);
-          },
-        },
-      },
-      configurable: true,
-    });
-
-    await setLocale('zh-Hans', { persist: false, syncStorage: true });
-    assert.equal(storage.get('hi0.locale'), 'zh-Hans');
-    assert.equal(applyHostSuggestedLocale('en-US'), null);
-    assert.equal(getLocale(), 'zh-Hans');
-    assert.equal(storage.get('hi0.locale'), 'zh-Hans');
-
-    // Without stored locale, applying a host hint updates memory without polluting localStorage
-    storage.clear();
-    await setLocale('en', { persist: false, syncStorage: false });
-    assert.equal(storage.has('hi0.locale'), false);
-    assert.equal(applyHostSuggestedLocale('zh-CN'), 'zh-Hans');
-    assert.equal(getLocale(), 'zh-Hans');
-    assert.equal(storage.has('hi0.locale'), false);
-  } finally {
-    if (prevWindowDesc) {
-      Object.defineProperty(globalThis, 'window', prevWindowDesc);
-    } else {
-      delete (globalThis as { window?: unknown }).window;
-    }
-    await setLocale(originalLocale || DEFAULT_LOCALE, { persist: false, syncStorage: false });
-  }
-
-  const appSrc = readFileSync(join(__dirname, '../src/App.tsx'), 'utf8');
-  assert.match(appSrc, /applyHostSuggestedLocale\(queryLocale\)/);
-  assert.match(appSrc, /applyHostSuggestedLocale\(msg\.locale\.trim\(\)\)/);
 });
 
 function walkSourceFiles(dir: string): string[] {
@@ -612,11 +492,10 @@ test('voice error codes, deliverable fallback titles, onboarding/picker/orb labe
     }
     assert.deepEqual(receivedTitles, ['交互应用', 'Interactive App']);
 
-    // Core desktop/onboarding keys resolve synchronously at 0 ms before settings loads
-    assert.ok(HAN_CHAR_RE.test(t('onboarding.os.byoEntryLink', undefined, 'zh-Hans')));
-    assert.ok(HAN_CHAR_RE.test(t('onboarding.os.voiceKeyLabel', { provider: 'Gemini' }, 'zh-Hans')));
-    assert.ok(HAN_CHAR_RE.test(t('managed.orb.agentAria', undefined, 'zh-Hans')));
-    assert.equal(t('managed.orb.agentAria', undefined, 'en'), 'Hi0 Agent');
+    // Core and desktop keys resolve synchronously at 0 ms before settings loads
+    assert.ok(HAN_CHAR_RE.test(t('common.close', undefined, 'zh-Hans')));
+    assert.ok(HAN_CHAR_RE.test(t('catalog.app.files', undefined, 'zh-Hans')));
+    assert.equal(t('catalog.app.files', undefined, 'en'), 'Files');
 
     // Settings namespace loads lazily on demand for both en and zh-Hans
     await Promise.all([
@@ -625,8 +504,8 @@ test('voice error codes, deliverable fallback titles, onboarding/picker/orb labe
     ]);
     assert.ok(HAN_CHAR_RE.test(t('settings.connectors.slack.xappLabel', undefined, 'zh-Hans')));
     assert.ok(HAN_CHAR_RE.test(t('settings.connectors.slack.xoxbLabel', undefined, 'zh-Hans')));
-    assert.ok(HAN_CHAR_RE.test(t('settings.agent.modelSourceLive', undefined, 'zh-Hans')));
-    assert.equal(t('settings.agent.modelSourceLive', undefined, 'en'), 'Live');
+    assert.ok(HAN_CHAR_RE.test(t('settings.mcp.status.connected', undefined, 'zh-Hans')));
+    assert.equal(t('settings.mcp.status.connected', undefined, 'en'), 'Connected');
 
     // formatNumber respects explicit locale
     assert.equal(formatNumber(12345, undefined, 'en'), '12,345');

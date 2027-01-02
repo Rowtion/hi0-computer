@@ -62,7 +62,7 @@ const ARCHIVE_EXTS = new Set<string>([
 
 const INSTALLER_EXTS = new Set<string>(['.deb', '.appimage']);
 
-export const IMAGE_EXTS = new Set([
+const IMAGE_EXTS = new Set([
   '.png',
   '.jpg',
   '.jpeg',
@@ -75,8 +75,8 @@ export const IMAGE_EXTS = new Set([
   '.tif',
   '.tiff',
 ]);
-export const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi', '.ogv']);
-export const AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.m4a', '.flac']);
+const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi', '.ogv']);
+const AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.m4a', '.flac']);
 const HTML_EXTS = new Set(['.html', '.htm']);
 const DATA_EXTS = new Set([
   '.csv',
@@ -90,20 +90,6 @@ const DATA_EXTS = new Set([
   '.sqlite',
   '.db',
   '.feather',
-]);
-export const BINARY_OFFICE_EXTS = new Set([
-  '.pdf',
-  '.docx',
-  '.doc',
-  '.pptx',
-  '.ppt',
-  '.odt',
-  '.xlsx',
-  '.xls',
-  '.ods',
-  '.parquet',
-  '.sqlite',
-  '.db',
 ]);
 
 const PREVIEW_EXTS = new Set<string>([
@@ -284,10 +270,6 @@ export function extractFileExtension(nameOrPath: string): string {
   const dot = lower.lastIndexOf('.');
   if (dot <= 0) return '';
   return lower.slice(dot);
-}
-
-export function isImageFile(nameOrPath: string): boolean {
-  return IMAGE_EXTS.has(extractFileExtension(nameOrPath));
 }
 
 export function isMediaFile(nameOrPath: string): boolean {

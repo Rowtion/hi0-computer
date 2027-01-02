@@ -87,21 +87,17 @@ test('main.tsx wraps root App in LazyMotion with async domMax and no src file im
   }
 });
 
-test('App.tsx and WlandStage.tsx lazy-load overlays and browser views without static component imports', () => {
-  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+test('main.tsx and WlandStage.tsx lazy-load Native Fusion surfaces and browser views without static component imports', () => {
+  const mainSrc = readFileSync(resolve(consoleRoot, 'src/main.tsx'), 'utf8');
   assert.doesNotMatch(
-    appSrc,
-    /import\s*\{[^}]*\bSpaceQuickLookOverlay\b[^}]*\}\s*from\s*['"]\.\/components\/SpaceQuickLookOverlay['"]/,
-    'App.tsx must not statically import SpaceQuickLookOverlay',
+    mainSrc,
+    /from\s*['"]\.\/fusion\/FusionComputerApp['"]/,
+    'main.tsx must lazy-load FusionComputerApp so corner orb boot stays ultra-light',
   );
-  assert.match(
-    appSrc,
-    /const\s+SpaceQuickLookOverlay\s*=\s*lazyWithReload\([\s\S]*?import\(['"]\.\/components\/SpaceQuickLookOverlay['"]\)/,
-  );
-  assert.match(
-    appSrc,
-    /<Suspense\s+fallback=\{<ModalSuspenseFallback\s*\/>\}>\s*<SpaceQuickLookOverlay\b/,
-  );
+  assert.match(mainSrc, /import\(['"]\.\/fusion\/FusionOrbApp['"]\)/);
+  assert.match(mainSrc, /import\(['"]\.\/fusion\/FusionComputerApp['"]\)/);
+  assert.match(mainSrc, /import\(['"]\.\/fusion\/FusionPanelApp['"]\)/);
+  assert.match(mainSrc, /import\(['"]\.\/fusion\/FusionSettingsApp['"]\)/);
 
   const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
   assert.doesNotMatch(
@@ -134,7 +130,7 @@ test('App.tsx and WlandStage.tsx lazy-load overlays and browser views without st
   );
 });
 
-test('production dist bundle keeps entry chunk under 500 kB and defers lazy chunks', () => {
+test('production dist bundle keeps entry chunk under 500 kB and defers lazy chunks (including WlandStage)', () => {
   if (!existsSync(distIndexHtml) || !existsSync(distAssetsDir)) {
     // Allow running unit tests standalone before a production build.
     return;
@@ -152,13 +148,16 @@ test('production dist bundle keeps entry chunk under 500 kB and defers lazy chun
     `Expected entry chunk ${entryFile} to be < 500 kB, got ${entryBytes} bytes`,
   );
 
-  for (const prefix of ['vendor-react-', 'vendor-motion-', 'vendor-wland-', 'vendor-ui-']) {
+  for (const prefix of ['vendor-react-', 'vendor-motion-', 'vendor-ui-']) {
     const match = assets.find((name) => name.startsWith(prefix) && name.endsWith('.js'));
     assert.ok(match, `Expected dedicated vendor chunk matching ${prefix}*.js`);
   }
 
   for (const lazyPrefix of [
-    'SpaceQuickLookOverlay-',
+    'space-stage-',
+    'FusionComputerApp-',
+    'FusionPanelApp-',
+    'FusionSettingsApp-',
     'Hi0BrowserWindow-',
     'HostBrowserViewport-',
     'motion-features-',
@@ -409,14 +408,14 @@ test('production build emits zero Circular chunk warnings and isolates managed-a
   );
 
   const isolatedLazyRoutePrefixes = [
-    'SettingsModal-',
-    'Hi0Onboarding-',
+    'FusionComputerApp-',
+    'FusionPanelApp-',
+    'FusionSettingsApp-',
+    'Hi0ImPanel-',
     'ConnectorsSettingsSection-',
     'ArtifactInspectorDrawer-',
-    'ManagedMarkdown-',
     'Hi0BrowserWindow-',
     'StandaloneArtifactViewer-',
-    'Hi0ActivityApp-',
   ];
 
   for (const prefix of isolatedLazyRoutePrefixes) {

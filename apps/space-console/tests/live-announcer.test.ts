@@ -189,109 +189,6 @@ test('LiveAnnouncerProvider mounts persistent polite and assertive sr-only regio
   );
 });
 
-test('HostFolderApprovalBanner wires aria-describedby to hostPath and pending count without duplicate role=alert', async () => {
-  const { HostFolderApprovalBanner } = await import('../src/security/HostFolderApprovalBanner');
-  const { I18nProvider } = await import('../src/i18n');
-
-  const singleHtml = renderToStaticMarkup(
-    React.createElement(
-      I18nProvider,
-      null,
-      React.createElement(HostFolderApprovalBanner, {
-        pending: [
-          {
-            id: 'req-1',
-            name: 'repo',
-            hostPath: '/Users/dev/repo',
-            client: 'Claude',
-            requestedAt: Date.now(),
-          },
-        ],
-        onResolved: () => {},
-      }),
-    ),
-  );
-
-  assert.match(singleHtml, /role="alertdialog"/);
-  assert.match(singleHtml, /aria-labelledby="hi0-folder-approval-title"/);
-  assert.match(singleHtml, /aria-describedby="hi0-folder-approval-path"/);
-  assert.match(singleHtml, /id="hi0-folder-approval-path"/);
-
-  const multiHtml = renderToStaticMarkup(
-    React.createElement(
-      I18nProvider,
-      null,
-      React.createElement(HostFolderApprovalBanner, {
-        pending: [
-          {
-            id: 'req-1',
-            name: 'repo-a',
-            hostPath: '/Users/dev/repo-a',
-            client: 'Claude',
-            requestedAt: Date.now(),
-          },
-          {
-            id: 'req-2',
-            name: 'repo-b',
-            hostPath: '/Users/dev/repo-b',
-            client: 'Codex',
-            requestedAt: Date.now(),
-          },
-        ],
-        onResolved: () => {},
-      }),
-    ),
-  );
-
-  assert.match(
-    multiHtml,
-    /aria-describedby="hi0-folder-approval-path hi0-folder-approval-count"/,
-    'multi-item queue must reference both hostPath and pending count in aria-describedby',
-  );
-  assert.match(multiHtml, /id="hi0-folder-approval-count"/);
-
-  const bannerSrc = readFileSync(
-    resolve(consoleRoot, 'src/security/HostFolderApprovalBanner.tsx'),
-    'utf8',
-  );
-  assert.doesNotMatch(
-    bannerSrc,
-    /hi0-handoff-bar__error[^>]*role="alert"/,
-    'inline approval error must not pair role="alert" with announce()',
-  );
-});
-
-test('StageLiveStreamStrip omits role=status and aria-live from streaming pre wrapper', async () => {
-  const { StageLiveStreamStrip } = await import('../src/components/StageLiveStreamStrip');
-  const { I18nProvider } = await import('../src/i18n');
-
-  const html = renderToStaticMarkup(
-    React.createElement(
-      I18nProvider,
-      null,
-      React.createElement(StageLiveStreamStrip, {
-        visible: true,
-        entry: {
-          actionId: 'act-1',
-          client: 'claude-code',
-          tier: 'T3',
-          summary: 'Running tests',
-          tool: 'shell_exec',
-          status: 'running',
-          command: 'pnpm test',
-          outputTail: 'running tests...\npassed',
-          startedAt: Date.now(),
-        },
-        onOpenActivity: () => {},
-      }),
-    ),
-  );
-
-  assert.match(html, /class="hi0-live-stream"/);
-  assert.doesNotMatch(html, /role="status"/, 'StageLiveStreamStrip must not wrap <pre> in role="status"');
-  assert.doesNotMatch(html, /aria-live=/, 'StageLiveStreamStrip must not wrap <pre> in aria-live');
-});
-
 test('AppErrorBoundary exposes role=status during reload and role=alert on crash fallback', async () => {
   const { AppErrorBoundary } = await import('../src/components/AppErrorBoundary');
 
@@ -321,10 +218,10 @@ test('main.tsx mounts LiveAnnouncerProvider inside I18nProvider and global.css d
   const mainSrc = readFileSync(resolve(consoleRoot, 'src/main.tsx'), 'utf8');
   const i18nIdx = mainSrc.indexOf('<I18nProvider>');
   const announcerIdx = mainSrc.indexOf('<LiveAnnouncerProvider>');
-  const appIdx = mainSrc.indexOf('<App />');
+  const appIdx = mainSrc.indexOf('<FusionComputerApp />');
   assert.ok(
     i18nIdx !== -1 && announcerIdx > i18nIdx && appIdx > announcerIdx,
-    'main.tsx must mount LiveAnnouncerProvider inside I18nProvider around App',
+    'main.tsx must mount LiveAnnouncerProvider inside I18nProvider around Fusion routes',
   );
 
   const globalCss = readFileSync(resolve(consoleRoot, 'src/styles/global.css'), 'utf8');
@@ -332,16 +229,6 @@ test('main.tsx mounts LiveAnnouncerProvider inside I18nProvider and global.css d
   assert.ok(srOnlyMatch, 'global.css must define .sr-only utility class');
   assert.doesNotMatch(srOnlyMatch[1], /display\s*:\s*none/i, '.sr-only must never use display: none');
   assert.doesNotMatch(srOnlyMatch[1], /visibility\s*:\s*hidden/i, '.sr-only must never use visibility: hidden');
-});
-
-test('conditionally mounted stage pills and UninstallSection done notice do not duplicate live roles', () => {
-  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  const wlandSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
-  const uninstallSrc = readFileSync(resolve(consoleRoot, 'src/settings/UninstallSection.tsx'), 'utf8');
-
-  assert.doesNotMatch(appSrc, /className="hi0-stage-pill[^"]*"[^>]*role="status"/);
-  assert.doesNotMatch(wlandSrc, /className="hi0-stage-pill[^"]*"[^>]*role="status"/);
-  assert.doesNotMatch(uninstallSrc, /hi0-macset__uninstall-done[^>]*role="status"/);
 });
 
 test('LiveSubtitleOverlay omits aria-live from rAF container and routes committed/debounced captions through LiveAnnouncerProvider', async () => {
@@ -390,46 +277,4 @@ test('LiveSubtitleOverlay omits aria-live from rAF container and routes committe
   assert.match(subtitleSrc, /dedupeKey:\s*'live-subtitle:sentence'/);
   assert.match(subtitleSrc, /throttleMs:/);
   assert.match(subtitleSrc, /lastAnnouncedSubtitleRef/);
-});
-
-test('NeedsYouTray, SpiritOrbDock, DiagnosticsSettingsSection, and OutputsGalleryView route status through LiveAnnouncerProvider with ref guards', () => {
-  const needsYouSrc = readFileSync(
-    resolve(consoleRoot, 'src/agent-island/NeedsYouTray.tsx'),
-    'utf8',
-  );
-  assert.match(needsYouSrc, /useLiveAnnouncer\(\)/);
-  assert.match(needsYouSrc, /announcedQuestionIdRef/);
-  assert.match(needsYouSrc, /announcedApprovalIdsRef/);
-  assert.match(needsYouSrc, /politeness:\s*'assertive'/);
-  assert.match(needsYouSrc, /dedupeKey:\s*`needs-you:question:\$\{reqId\}`/);
-  assert.match(needsYouSrc, /dedupeKey:\s*`needs-you:approval:\$\{item\.id\}`/);
-
-  const orbSrc = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
-    'utf8',
-  );
-  assert.match(orbSrc, /useLiveAnnouncer\(\)/);
-  assert.match(orbSrc, /lastAnnouncedSidecarKeyRef/);
-  assert.match(orbSrc, /dedupeKey:\s*`sidecar:error:\$\{latestSidecar\.queryId\}`/);
-  assert.match(orbSrc, /dedupeKey:\s*`sidecar:answer:\$\{latestSidecar\.queryId\}`/);
-
-  const diagSrc = readFileSync(
-    resolve(consoleRoot, 'src/settings/DiagnosticsSettingsSection.tsx'),
-    'utf8',
-  );
-  assert.match(diagSrc, /useLiveAnnouncer\(\)/);
-  assert.match(diagSrc, /prevErrorRef/);
-  assert.match(diagSrc, /prevLoadingRef/);
-  assert.match(diagSrc, /politeness:\s*'assertive'[\s\S]{0,60}dedupeKey:\s*'diagnostics:error'/);
-  assert.match(diagSrc, /politeness:\s*'polite'[\s\S]{0,60}dedupeKey:\s*'diagnostics:running'/);
-
-  const gallerySrc = readFileSync(
-    resolve(consoleRoot, 'src/native-apps/OutputsGalleryView.tsx'),
-    'utf8',
-  );
-  assert.match(gallerySrc, /useLiveAnnouncer\(\)/);
-  assert.match(gallerySrc, /prevSelectionRef/);
-  assert.match(gallerySrc, /prevEmptyFilterRef/);
-  assert.match(gallerySrc, /dedupeKey:\s*'outputs-gallery:selection'/);
-  assert.match(gallerySrc, /dedupeKey:\s*'outputs-gallery:empty-filter'/);
 });

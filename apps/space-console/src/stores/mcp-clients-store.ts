@@ -372,7 +372,7 @@ function useMcpClientsStore(): McpClientsSnapshot {
  * Registers a background polling lease on the shared `/api/mcp/clients` store WITHOUT
  * subscribing the calling component to store re-renders (keeps root `App` render-free on polls).
  */
-export function useMcpClientsBackgroundLease(enabled: boolean, fast = false): void {
+function useMcpClientsBackgroundLease(enabled: boolean, fast = false): void {
   useEffect(() => {
     if (!enabled) return;
     const lease: PollLease = { fast };

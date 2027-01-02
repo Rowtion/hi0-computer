@@ -1,7 +1,5 @@
 import { useSyncExternalStore } from 'react';
 
-export type SpiritOrbStage = 'orb' | 'capsule' | 'panel';
-
 type SpiritOrbEdge = 'left' | 'right' | 'top' | 'bottom';
 
 export type SpiritOrbAnchor =
@@ -96,10 +94,10 @@ const DEFAULT_ORB_RAIL: SpiritOrbRailPosition = {
 };
 
 const ORB_DIAMETER_PX = 62;
-export const ORB_RADIUS_PX = ORB_DIAMETER_PX / 2;
-export const ORB_EDGE_MARGIN_PX = 18;
+const ORB_RADIUS_PX = ORB_DIAMETER_PX / 2;
+const ORB_EDGE_MARGIN_PX = 18;
 /** Minimum vertical clearance from top of screen so maximized window `— □ ×` controls & browser tabs are NEVER covered. */
-export const ORB_TOP_CLEARANCE_PX = 60;
+const ORB_TOP_CLEARANCE_PX = 60;
 const ORB_CORNER_INSET_PX = 56;
 const ORB_TOP_RIGHT_CONTROLS_INSET_PX = 168;
 const ORB_TOP_LEFT_TRIGGER_INSET_PX = 76;
@@ -132,27 +130,6 @@ export function shouldOrbClickToggleVoice(opts: {
 }
 
 /**
- * Decouples resting-orb default click preference (`orbDefaultInteraction === 'text'`)
- * from explicit Live Voice controls (explicit mic button and voice alert retry).
- */
-export function resolveOrbPrimaryAction(opts: {
-  effectiveLiveVoiceActive: boolean;
-  isBootstrapActive: boolean;
-  configured: boolean;
-  orbDefaultInteraction: 'voice' | 'text';
-}): 'capsule' | 'toggle-voice' {
-  if (
-    !opts.effectiveLiveVoiceActive &&
-    !opts.isBootstrapActive &&
-    opts.configured &&
-    opts.orbDefaultInteraction === 'text'
-  ) {
-    return 'capsule';
-  }
-  return 'toggle-voice';
-}
-
-/**
  * Only capture remote (submitted-in-another-window) turns for ephemeral overhead display
  * when this window is actively visible and focused — never in idle background/side-pane tabs.
  */
@@ -166,14 +143,9 @@ export function shouldObserveRemoteTurnInWindow(opts: {
 const RAIL_STORAGE_KEY = 'hi0.spiritOrb.rail';
 const LEGACY_ANCHOR_STORAGE_KEY = 'hi0.spiritOrb.anchor';
 
-export function clampNum(val: number, min: number, max: number): number {
+function clampNum(val: number, min: number, max: number): number {
   if (max < min) return (min + max) / 2;
   return Math.max(min, Math.min(max, val));
-}
-
-export function normalizeStageInput(raw: SpiritOrbStage | 'voice' | undefined): SpiritOrbStage {
-  if (raw === 'capsule' || raw === 'panel') return 'capsule';
-  return 'orb';
 }
 
 export function getViewportSize(): ViewportSize {
@@ -316,7 +288,7 @@ export interface MagneticAnchorTarget {
   y: number;
 }
 
-export function resolveMagneticAnchorPoints(
+function resolveMagneticAnchorPoints(
   viewport: ViewportSize,
   opts?: { topIslandVisible?: boolean },
 ): MagneticAnchorTarget[] {
@@ -346,7 +318,7 @@ export function resolveRailForMagneticAnchor(
   );
 }
 
-export function snapPointToMagneticAnchor(
+function snapPointToMagneticAnchor(
   clientX: number,
   clientY: number,
   viewport: ViewportSize,
@@ -363,125 +335,6 @@ export function snapPointToMagneticAnchor(
     }
   }
   return best;
-}
-
-export function inferRunningInputMode(text: string): 'ask' | 'steer' {
-  const clean = text.trim();
-  if (!clean) return 'ask';
-  if (
-    /[?？]$/.test(clean) ||
-    /^(?:what|how|where|why|which|who|status|progress|is\s+it|are\s+you|did\s+it|can\s+you\s+tell|做到哪|什么情况|进度|现在在|多少|为什么|怎么|完成了吗|还在)/i.test(
-      clean,
-    )
-  ) {
-    return 'ask';
-  }
-  return 'steer';
-}
-
-const LONG_PASTE_CHAR_THRESHOLD = 240;
-const LONG_PASTE_LINE_THRESHOLD = 4;
-
-/**
- * Collapses multi-paragraph or long plain-text pastes into a compact removable chip inside
- * the single-row `Ask Hi0...` capsule so users can type a concise instruction alongside
- * large pasted passages, then let the whole prompt evaporate cleanly upon Enter.
- */
-export function shouldCollapsePastedTextToChip(rawText: string): boolean {
-  const normalized = rawText.replace(/\r\n?/g, '\n').trim();
-  if (!normalized) return false;
-  if (normalized.length >= LONG_PASTE_CHAR_THRESHOLD) return true;
-  return normalized.split('\n').length >= LONG_PASTE_LINE_THRESHOLD;
-}
-
-export type ManagedActivityMessageKey =
-  | 'managed.stage.thinking'
-  | 'managed.activity.craftingUi'
-  | 'managed.activity.searching'
-  | 'managed.activity.browsing'
-  | 'managed.activity.runningCommand'
-  | 'managed.activity.workingFiles'
-  | 'managed.activity.checkingTime'
-  | 'managed.activity.updatingWorkspace'
-  | 'managed.activity.checkingMemory'
-  | 'managed.activity.working';
-
-/**
- * Translates internal agent/runtime tool names (e.g. `quick_web_search`, `synthesize_intelligent_ui`)
- * into calm human-readable activity phrases so users never see raw snake_case identifiers.
- */
-export function formatManagedActivityLabel(
-  toolName: string | null | undefined,
-  t: (key: ManagedActivityMessageKey) => string,
-): string {
-  const clean = (toolName ?? '').trim().toLowerCase();
-  if (!clean) return t('managed.stage.thinking');
-  if (/(?:synthesize_intelligent_ui|intelligent_ui|deliverable|artifact)/.test(clean)) {
-    return t('managed.activity.craftingUi');
-  }
-  if (/(?:web_search|quick_web_search|search_web|google_search|^search$)/.test(clean)) {
-    return t('managed.activity.searching');
-  }
-  if (/(?:open_url|browser|web_fetch|fetch_url|navigate|cdp|page)/.test(clean)) {
-    return t('managed.activity.browsing');
-  }
-  if (/(?:shell|bash|terminal|exec|command|process|code)/.test(clean)) {
-    return t('managed.activity.runningCommand');
-  }
-  if (/(?:workspace_files|read_file|write_file|edit_file|list_dir|glob|grep|file|output)/.test(clean)) {
-    return t('managed.activity.workingFiles');
-  }
-  if (/(?:current_time|clock|date)/.test(clean)) {
-    return t('managed.activity.checkingTime');
-  }
-  if (/(?:configure_system|desktop|wallpaper|widget|stage_control|subtitle|voice)/.test(clean)) {
-    return t('managed.activity.updatingWorkspace');
-  }
-  if (/(?:memory|profile|recall)/.test(clean)) {
-    return t('managed.activity.checkingMemory');
-  }
-  return t('managed.activity.working');
-}
-
-const TEXT_RECEIPT_MAX_CHARS = 180;
-
-export function formatSubtitleReceiptText(raw: string): { text: string; truncated: boolean } {
-  const stripped = raw
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/^\s*(?:[-*+]|\d+\.)\s+/gm, '')
-    .replace(/^\s*>\s?/gm, '')
-    .replace(/(^|[\s([{"'「（])_([^_\n]+?)_(?=$|[\s.,!?;:)\]}"'」）])/g, '$1$2')
-    .replace(/[*~`]+/g, '')
-    .replace(/\r?\n+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!stripped) return { text: '', truncated: false };
-  if (stripped.length <= TEXT_RECEIPT_MAX_CHARS) {
-    return { text: stripped, truncated: false };
-  }
-  const slice = stripped.slice(0, TEXT_RECEIPT_MAX_CHARS);
-  const sentenceEnd = Math.max(
-    slice.lastIndexOf('。'),
-    slice.lastIndexOf('！'),
-    slice.lastIndexOf('？'),
-    slice.lastIndexOf('. '),
-    slice.lastIndexOf('! '),
-    slice.lastIndexOf('? '),
-  );
-  if (sentenceEnd >= Math.floor(TEXT_RECEIPT_MAX_CHARS * 0.45)) {
-    return { text: slice.slice(0, sentenceEnd + 1).trim(), truncated: true };
-  }
-  return { text: `${slice.trimEnd()}…`, truncated: true };
-}
-
-export function formatCompactElapsedClock(elapsedSeconds: number): string {
-  const safe = Math.max(0, Math.floor(elapsedSeconds));
-  const mins = Math.floor(safe / 60);
-  const secs = String(safe % 60).padStart(2, '0');
-  return `${mins}:${secs}`;
 }
 
 const persistedRailListeners = new Set<() => void>();

@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode } from 'react';
+import { createContext, useContext } from 'react';
 import type { Hi0UiDocument } from './intelligent-ui-compiler';
 import type { DesktopWidgetSlot } from './useDesktopCustomization';
 
@@ -18,20 +18,6 @@ export interface Hi0UiHostActionHandlers {
 }
 
 const IntelligentUiActionContext = createContext<Hi0UiHostActionHandlers | null>(null);
-
-export function IntelligentUiActionProvider({
-  handlers,
-  children,
-}: {
-  handlers: Hi0UiHostActionHandlers;
-  children: ReactNode;
-}) {
-  return (
-    <IntelligentUiActionContext.Provider value={handlers}>
-      {children}
-    </IntelligentUiActionContext.Provider>
-  );
-}
 
 export function useIntelligentUiActions(): Hi0UiHostActionHandlers | null {
   return useContext(IntelligentUiActionContext);

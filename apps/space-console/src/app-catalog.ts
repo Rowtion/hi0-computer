@@ -177,7 +177,7 @@ export function findMatchingWindows(
   return matched;
 }
 
-export function isPinnedDockApp(app: GuestAppInfo): boolean {
+function isPinnedDockApp(app: GuestAppInfo): boolean {
   if (!isDesktopGuiApp(app)) return false;
   return Boolean(app.pinnedInDock) || app.id === 'chromium' || app.id === 'foot';
 }

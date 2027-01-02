@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
-import { dirname, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { setLocale } from '../src/i18n';
@@ -24,9 +21,6 @@ export async function load(url, context, nextLoad) {
 }
 `;
 register(`data:text/javascript;base64,${Buffer.from(cssLoaderSource, 'utf8').toString('base64')}`);
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const consoleRoot = resolve(__dirname, '..');
 
 test('formatUserError maps network, timeout, auth, not-found, disk, permission, server, runtime, and policy errors in en and zh-Hans', () => {
   const cases: Array<{
@@ -167,69 +161,4 @@ test('TechnicalDetailsDisclosure stays collapsed by default and reveals diagnost
   assert.doesNotMatch(zhCollapsedHtml, /HTTP 500/);
 
   await setLocale('en', { persist: false });
-});
-
-test('Settings and Onboarding views route raw errors and technical identifiers through formatUserError and TechnicalDetailsDisclosure', async () => {
-  const { formatUserError } = await import('../src/lib/error-format');
-
-  const zhInvalidKey = formatUserError('API key not valid. Please pass a valid API key.', {
-    locale: 'zh-Hans',
-  });
-  assert.equal(zhInvalidKey.summary, 'API 密钥无效');
-  const enInvalidKey = formatUserError('API key not valid. Please pass a valid API key.', {
-    locale: 'en',
-  });
-  assert.equal(enInvalidKey.summary, 'Invalid API key');
-
-  const zhQuota = formatUserError('HTTP 429 RESOURCE_EXHAUSTED: quota exceeded', {
-    locale: 'zh-Hans',
-  });
-  assert.equal(zhQuota.summary, '请求额度或频率已达上限');
-
-  const uninstallSrc = readFileSync(
-    resolve(consoleRoot, 'src/settings/UninstallSection.tsx'),
-    'utf8',
-  );
-  const networkSrc = readFileSync(
-    resolve(consoleRoot, 'src/settings/NetworkSettingsSection.tsx'),
-    'utf8',
-  );
-  const externalRowSrc = readFileSync(
-    resolve(consoleRoot, 'src/settings/ExternalAgentAccessRow.tsx'),
-    'utf8',
-  );
-  const agentModelsSrc = readFileSync(
-    resolve(consoleRoot, 'src/settings/AgentModelsSettingsSection.tsx'),
-    'utf8',
-  );
-  const connectorsSrc = readFileSync(
-    resolve(consoleRoot, 'src/settings/ConnectorsSettingsSection.tsx'),
-    'utf8',
-  );
-  const onboardingSrc = readFileSync(
-    resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'),
-    'utf8',
-  );
-
-  for (const [name, src] of [
-    ['UninstallSection.tsx', uninstallSrc],
-    ['NetworkSettingsSection.tsx', networkSrc],
-    ['ExternalAgentAccessRow.tsx', externalRowSrc],
-    ['Hi0Onboarding.tsx', onboardingSrc],
-  ] as const) {
-    assert.match(src, /\bformatUserError\(/, `${name} should use formatUserError`);
-    assert.match(
-      src,
-      /<TechnicalDetailsDisclosure\b/,
-      `${name} should render TechnicalDetailsDisclosure`,
-    );
-  }
-  assert.match(agentModelsSrc, /\bformatUserError\(/);
-  assert.match(connectorsSrc, /\bformatUserError\(/);
-
-  assert.doesNotMatch(
-    uninstallSrc,
-    /\[\.\.\.plan\.containers,\s*\.\.\.plan\.images\]\.join/,
-    'UninstallSection must not join raw container/image names in the primary list',
-  );
 });

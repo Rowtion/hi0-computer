@@ -56,7 +56,7 @@ export interface StagePopoverPosition {
   groupsMaxHeight: number;
 }
 
-export function computeStagePopoverPosition(opts: {
+function computeStagePopoverPosition(opts: {
   triggerRect: StagePopoverRect;
   viewportWidth: number;
   viewportHeight: number;

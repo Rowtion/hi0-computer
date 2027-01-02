@@ -235,24 +235,6 @@ export interface ArtifactMetaPatch {
   archived?: boolean;
 }
 
-export interface DuplicateArtifactResult {
-  ok: boolean;
-  artifact?: {
-    id: string;
-    title: string;
-    description?: string;
-    icon?: string;
-    folder?: string;
-    pinned?: boolean;
-    archived?: boolean;
-    createdAt: number;
-    updatedAt: number;
-    versions?: ArtifactVersionSummary[];
-  };
-  previewUrl?: string | null;
-  error?: string;
-}
-
 export async function patchArtifactMeta(
   id: string,
   patch: ArtifactMetaPatch,
@@ -294,29 +276,6 @@ export async function patchArtifactMeta(
     pinned: res.data.artifact?.pinned,
     archived: res.data.artifact?.archived,
     artifact: res.data.artifact,
-  };
-}
-
-export async function duplicateArtifactById(
-  id: string,
-  title?: string,
-): Promise<DuplicateArtifactResult> {
-  const res = await artifactRequest<{
-    ok?: boolean;
-    artifact?: DuplicateArtifactResult['artifact'];
-    previewUrl?: string | null;
-  }>(`/api/artifacts/${encodeURIComponent(id)}/duplicate`, {
-    method: 'POST',
-    json: title ? { title } : {},
-    validate: (body) => Boolean(body.artifact),
-  });
-  if (!res.ok) {
-    return { ok: false, error: res.error };
-  }
-  return {
-    ok: true,
-    artifact: res.data.artifact,
-    previewUrl: res.data.previewUrl ?? null,
   };
 }
 

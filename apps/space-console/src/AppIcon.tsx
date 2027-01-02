@@ -305,7 +305,7 @@ function BuiltinPreviewIcon({ size }: { size: number }) {
   );
 }
 
-export function SystemLauncherIcon({ size = 34 }: { size?: number }) {
+function SystemLauncherIcon({ size = 34 }: { size?: number }) {
   const uid = useId();
   return (
     <svg width={size} height={size} viewBox="0 0 64 64" fill="none" aria-hidden="true">
@@ -339,7 +339,7 @@ export function SystemLauncherIcon({ size = 34 }: { size?: number }) {
   );
 }
 
-export function SystemSettingsIcon({ size = 34 }: { size?: number }) {
+function SystemSettingsIcon({ size = 34 }: { size?: number }) {
   const uid = useId();
   const bodyId = `${uid}-body`;
   const ringId = `${uid}-ring`;

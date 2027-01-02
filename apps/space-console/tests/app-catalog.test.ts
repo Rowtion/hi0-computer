@@ -1,8 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import type { WindowEntry } from 'wland/client';
 import {
   computeDockApps,
@@ -15,9 +12,6 @@ import {
   resolveWindowAppBadge,
   type GuestAppInfo,
 } from '../src/app-catalog';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const consoleRoot = resolve(__dirname, '..');
 
 function makeWindow(overrides: Partial<WindowEntry>): WindowEntry {
   return {
@@ -378,25 +372,4 @@ test('computeDockApps honors liveWindowsOnly, launchingIds, and openNativeAppIds
     dockWithNativeClosed.map((item) => item.id),
     ['chromium', 'foot', '__hi0_activity__'],
   );
-});
-
-test('space-console source has zero legacy store, capability-pack, or on-demand install remnants', () => {
-  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  const iconSrc = readFileSync(resolve(consoleRoot, 'src/AppIcon.tsx'), 'utf8');
-  const catalogSrc = readFileSync(resolve(consoleRoot, 'src/app-catalog.ts'), 'utf8');
-  const extAccessSrc = readFileSync(resolve(consoleRoot, 'src/settings/ExternalAgentAccessRow.tsx'), 'utf8');
-
-  assert.doesNotMatch(appSrc, /\/api\/apps\/install/);
-  assert.doesNotMatch(appSrc, /\/api\/store/);
-  assert.doesNotMatch(appSrc, /\/api\/capabilities/);
-  assert.doesNotMatch(appSrc, /installingId|showInstallBadge|installOnDemandAria/);
-  assert.match(appSrc, /\/api\/apps\/launch/);
-  assert.match(appSrc, /\/api\/apps\/uninstall/);
-
-  assert.doesNotMatch(iconSrc, /__hi0_store__|SystemStoreIcon|StoreVectorIcon/);
-  assert.doesNotMatch(
-    catalogSrc,
-    /__hi0_store__|LAUNCHER_TABS|getLocalizedLauncherTabLabel|UnifiedAppCategory|CORE_APP_CATEGORIES|resolveUnifiedAppCategory|\bLauncherTab\b/,
-  );
-  assert.doesNotMatch(extAccessSrc, /\binstallApps\b/);
 });

@@ -54,7 +54,7 @@ export interface SpatialDeliverableItem {
 
 const HI0_UI_FENCE_RE = /```(?:hi0-ui|hi0ui)[ \t]*\r?\n([\s\S]*?)(?:```|$)/i;
 
-export function extractHi0UiCodeFromDeliverableText(rawText: string): {
+function extractHi0UiCodeFromDeliverableText(rawText: string): {
   foundFence: boolean;
   rawCode: string;
   fenceClosed: boolean;
@@ -777,32 +777,6 @@ export function upsertSpatialDeliverableFromLiveOutput(
   return nextDeliverable;
 }
 
-/**
- * Surfaces any structured ```hi0-ui deliverable emitted by a text prompt turn (`⌘K`) onto the Spatial Canvas,
- * while ignoring plain conversational markdown messages.
- */
-export function upsertSpatialDeliverableFromTurnText(input: {
-  turnKey: string;
-  sessionId: string | null;
-  markdown: string;
-  final: boolean;
-}): SpatialDeliverableItem | null {
-  const extracted = extractHi0UiCodeFromDeliverableText(input.markdown);
-  if (!extracted.foundFence) {
-    return getSpatialDeliverable();
-  }
-  const outputId = `turn_iui_${input.turnKey}`;
-  if (dismissedOutputIds.has(outputId)) {
-    return getSpatialDeliverable();
-  }
-  return upsertSpatialDeliverableFromLiveOutput({
-    outputId,
-    text: input.markdown,
-    final: input.final,
-    sessionId: input.sessionId,
-  });
-}
-
 export function markSpatialDeliverableSaved(outputId: string, savedOutputPath: string): void {
   const idx = activeDeliverables.findIndex((item) => item.outputId === outputId);
   if (idx < 0) return;
@@ -868,26 +842,6 @@ export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
     setLiveCanvasActivity({ phase: 'idle' });
   }
   return changed;
-}
-
-export function dismissSpatialDeliverableByTitle(rawTitle: string): boolean {
-  const query = rawTitle.trim().toLowerCase();
-  if (!query || activeDeliverables.length === 0) return false;
-  const tokens = query
-    .split(/[\s\-_/:：·,，。()（）]+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 2);
-  const matching = activeDeliverables.filter((item) => {
-    const title = `${item.title ?? ''} ${item.document?.title ?? ''}`.trim().toLowerCase();
-    if (!title) return false;
-    if (title.includes(query) || query.includes(title)) return true;
-    return tokens.length > 0 && tokens.some((tok) => title.includes(tok));
-  });
-  if (matching.length === 0) return false;
-  for (const item of matching) {
-    dismissSpatialDeliverable(item.outputId);
-  }
-  return true;
 }
 
 export function dismissSpatialDeliverable(outputId?: string): void {

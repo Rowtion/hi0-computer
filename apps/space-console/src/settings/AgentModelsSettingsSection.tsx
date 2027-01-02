@@ -26,7 +26,6 @@ import { useCopyFeedback } from '../lib/clipboard';
 import { formatUserError } from '../lib/error-format';
 import { hubMutate } from '../lib/hub-mutation';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
-import type { OnboardingSetupStep } from '../onboarding/Hi0Onboarding';
 import { ProviderBrandIcon } from '../managed-agent/ProviderBrandIcon';
 import { StageModelPopover } from '../managed-agent/StageModelPopover';
 import {
@@ -68,7 +67,6 @@ import './agent-models.css';
 export interface AgentModelsSettingsSectionProps {
   active: boolean;
   onChanged?: () => void;
-  onOpenOnboarding?: (step: OnboardingSetupStep) => void;
 }
 
 // v0.4.0 focuses built-in Personal Agent on Google Gemini so voice, vision, and desktop control stay unified.

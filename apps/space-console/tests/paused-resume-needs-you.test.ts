@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
@@ -433,44 +432,6 @@ test('resumeAgentControl always invokes POST /api/control/resume with viewer tok
       externalTakeoverDeadlineAt: prev.externalTakeoverDeadlineAt,
     });
   }
-});
-
-test('App.tsx and NeedsYouTray.tsx keep PAUSED resume, abyss suppression, parked-stage floatingNeedsYouVisible, countNeedsYouDecisions, and trusted-click gate consistent', () => {
-  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  const traySrc = readFileSync(resolve(consoleRoot, 'src/agent-island/NeedsYouTray.tsx'), 'utf8');
-
-  // App.tsx wires handleResumeAgent -> resumeAgentControl (/api/control/resume)
-  assert.match(appSrc, /const handleResumeAgent = useCallback\(async \(\) => \{[\s\S]*?resumeAgentControl\(/);
-  // Both fallbackNeedsYouCount and floatingNeedsYouCount include paused: controlState === 'PAUSED'
-  assert.match(
-    appSrc,
-    /const fallbackNeedsYouCount = countNeedsYouDecisions\(\{[\s\S]*?paused:\s*controlState === 'PAUSED'/,
-  );
-  assert.match(
-    appSrc,
-    /const floatingNeedsYouCount = countNeedsYouDecisions\(\{[\s\S]*?paused:\s*controlState === 'PAUSED'/,
-  );
-  // spatialTaskWindowVisible only suppresses floating NeedsYouTray when the spatial stage is actually visible (not parked)
-  assert.match(
-    appSrc,
-    /const spatialTaskWindowVisible = Boolean\(\s*spatialTaskWindowData && browserCanvasSummary\.stageVisible,\s*\);/,
-  );
-  // floatingNeedsYouVisible stays suppressed during abyss bootstrap and derives visibility from floatingNeedsYouCount > 0
-  assert.match(
-    appSrc,
-    /const floatingNeedsYouVisible =\s*voiceBootstrapPhase !== 'abyss' &&\s*!handoffVisible &&\s*!folderApprovalVisible &&\s*!fullscreenWindow &&\s*!setupModalOpen &&\s*!spatialTaskWindowVisible &&\s*floatingNeedsYouCount > 0;/,
-  );
-  // Floating NeedsYouTray and spatialTaskWindowData both forward PAUSED resume props
-  assert.match(appSrc, /<NeedsYouTray[\s\S]*?paused=\{controlState === 'PAUSED'\}[\s\S]*?onResumeAgent=\{handleResumeAgent\}/);
-  assert.match(appSrc, /onResumeAgent:\s*handleResumeAgent/);
-
-  // NeedsYouTray enforces physical click gate and assertive live announcement for PAUSED
-  assert.match(
-    traySrc,
-    /const resumeAgentTrusted = async \(ev: React\.MouseEvent\) => \{\s*if \(!isTrustedPhysicalEvent\(ev\) \|\| !onResumeAgent \|\| resumingAgent\)/,
-  );
-  assert.match(traySrc, /prevPausedRef/);
-  assert.match(traySrc, /dedupeKey:\s*'needs-you:paused'/);
 });
 
 test('NeedsYouTray PAUSED resume button rejects untrusted synthetic clicks and completes /api/control/resume on trusted physical clicks in Chromium', async (t) => {

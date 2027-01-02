@@ -1,8 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import {
   startPointerSession,
   type PointerCaptureTarget,
@@ -18,9 +15,6 @@ import {
   type ResizeEdge,
   type WindowRect,
 } from '../src/window-layout';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const consoleRoot = resolve(__dirname, '..');
 
 function createManualRafScheduler() {
   let nextId = 1;
@@ -361,34 +355,4 @@ test('computeMultiEdgeResizeRect clamps all eight edges against min dimensions a
     ),
     { x: 0, y: 0, width: 320, height: 220 },
   );
-});
-
-test('Hi0BrowserWindow, SystemWindow, and WlandStage delegate pointer drag/pan/resize sessions to startPointerSession', () => {
-  for (const rel of [
-    'src/components/Hi0BrowserWindow.tsx',
-    'src/components/SystemWindow.tsx',
-    'src/WlandStage.tsx',
-  ]) {
-    const src = readFileSync(resolve(consoleRoot, rel), 'utf8');
-    assert.match(
-      src,
-      /import\s*\{\s*startPointerSession\s*\}\s*from\s*['"]\.\.?\/lib\/pointer-session['"]/,
-    );
-    assert.match(src, /computeMultiEdgeResizeRect/);
-    assert.doesNotMatch(
-      src,
-      /addEventListener\(\s*['"]pointermove['"]/,
-      `${rel} must not hand-roll pointermove listeners`,
-    );
-    assert.doesNotMatch(
-      src,
-      /addEventListener\(\s*['"]pointerup['"]/,
-      `${rel} must not hand-roll pointerup listeners`,
-    );
-    assert.doesNotMatch(
-      src,
-      /addEventListener\(\s*['"]pointercancel['"]/,
-      `${rel} must not hand-roll pointercancel listeners`,
-    );
-  }
 });

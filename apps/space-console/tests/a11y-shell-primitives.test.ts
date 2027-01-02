@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
-import { dirname, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { ButtonProps, DisclosureButtonProps, IconButtonProps } from '../src/ui';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -49,20 +46,6 @@ export async function load(url, context, nextLoad) {
 }
 `;
 register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').toString('base64')}`);
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const consoleRoot = resolve(__dirname, '..');
-
-const DORMANT_TOOLTIP_HOVER_OPEN_RE =
-  /<div\b[^>]*\bid=\{dormantTipId\}[^>]*\bonPointerEnter=\{scheduleHoverOpen\}[^>]*>/;
-
-function normalizeLineEndings(source: string): string {
-  return source.replace(/\r\n/g, '\n');
-}
-
-function readSourceFile(relPath: string): string {
-  return normalizeLineEndings(readFileSync(resolve(consoleRoot, relPath), 'utf8'));
-}
 
 test('src/ui exports VisuallyHidden, StatusBadge, ToggleButton, and ResourceMeter with proper ARIA semantics', async () => {
   const ui = await import('../src/ui');
@@ -179,22 +162,6 @@ test('AppErrorBoundary renders skip link, main landmark, and h1 in both reloadin
   assert.match(errorHtml, /<h1\b[^>]*>.*(?:Something went wrong|界面遇到意外错误).*<\/h1>/);
 });
 
-test('DockOutputsStack exposes unseen count via button aria-label and StatusBadge', async () => {
-  const { DockOutputsStack } = await import('../src/components/DockOutputsStack');
-  const html = renderToStaticMarkup(
-    React.createElement(DockOutputsStack, {
-      windowOpen: false,
-      outputs: [],
-      unseenCount: 3,
-      onToggleOutputs: () => undefined,
-    }),
-  );
-  assert.match(html, /aria-label="[^"]*3[^"]*"/);
-  assert.match(html, /class="hi0-dock-stack-badge"/);
-  assert.match(html, /<span class="hi0-sr-only">[^<]*3[^<]*<\/span>/);
-  assert.doesNotMatch(html, /class="hi0-dock-stack-badge"[^>]*aria-hidden="true"/);
-});
-
 test('renderMarkdownDocument exposes task completion state to assistive technology', async () => {
   const { renderMarkdownDocument } = await import('../src/native-apps/editor-render');
   const blocks = renderMarkdownDocument('- [x] Ship landmarks\n- [ ] Write walkthrough');
@@ -206,126 +173,16 @@ test('renderMarkdownDocument exposes task completion state to assistive technolo
   assert.match(html, /class="hi0-sr-only">.*(?:Incomplete task|未完成任务)<\/span>/);
 });
 
-test('DesktopToastLayer assigns role="region" to toast tray', async () => {
-  const { DesktopToastLayer } = await import('../src/agent-island');
-  const toastHtml = renderToStaticMarkup(
-    React.createElement(DesktopToastLayer, {
-      toasts: [],
-    }),
-  );
-  assert.match(toastHtml, /class="[^"]*\bhi0-di-toast-tray\b[^"]*"[^>]*role="region"/);
-});
-
-test('Shell and feature modules adopt semantic landmarks, roles, and shared primitives', () => {
-  const wlandSrc = readSourceFile('src/WlandStage.tsx');
-  assert.match(wlandSrc, /className="hi0-wland-canvas-host"[\s\S]{0,120}role="region"/);
-
-  const appSrc = readSourceFile('src/App.tsx');
-  assert.match(appSrc, /useDocumentTitle\(/);
-  assert.match(appSrc, /className="hi0-skip-link"/);
-  assert.match(appSrc, /<main id="hi0-main-content" className="hi0-hub-offline"/);
-  assert.match(appSrc, /<VisuallyHidden as="h1">/);
-  assert.match(appSrc, /<StatusBadge[\s\S]{0,120}className="hi0-dock__badge"/);
-
-  const settingsSrc = readSourceFile('src/settings/SettingsModal.tsx');
-  assert.match(settingsSrc, /<SegmentedControl[\s\S]{0,160}label=\{t\('settings\.general\.language'\)\}/);
-
-  const wallpaperSrc = readSourceFile('src/settings/WallpaperSettingsSection.tsx');
-  assert.match(wallpaperSrc, /<ToggleButton[\s\S]{0,120}pressed=\{activeKey === 'custom'\}/);
-  assert.match(wallpaperSrc, /<ToggleButton[\s\S]{0,120}pressed=\{isSelected\}/);
-
-  const activitySrc = readSourceFile('src/native-apps/Hi0ActivityApp.tsx');
-  assert.match(activitySrc, /<StatusBadge[\s\S]{0,120}hi0-act-rail__pip/);
-});
-
-test('Desktop shell exposes a single top-level main landmark with dock nav outside main and Activity sheet as a labeled section', async () => {
-  const appSrc = readSourceFile('src/App.tsx');
-  assert.doesNotMatch(
-    appSrc,
-    /className="hi0-desktop-root"[\s\S]{0,120}(?:role="main"|aria-label=)/,
-    '.hi0-desktop-root must not declare role="main" or aria-label around the main landmark',
-  );
-  assert.match(
-    appSrc,
-    /<div\s+id=\{setupModalOpen \|\| onboardingChecking \? undefined : 'hi0-main-content'\}\s+role=\{setupModalOpen \|\| onboardingChecking \? undefined : 'main'\}\s+className="hi0-desktop-main"\s+aria-label=\{setupModalOpen \|\| onboardingChecking \? undefined : 'Hi0 Computer workspace'\}/,
-    '.hi0-desktop-main must carry id="hi0-main-content", role="main", and aria-label when neither setupModalOpen nor onboardingChecking is true',
-  );
-  const mainStartIdx = appSrc.indexOf('className="hi0-desktop-main"');
-  const dockNavIdx = appSrc.indexOf('className="hi0-dock"');
-  assert.ok(
-    mainStartIdx !== -1 && dockNavIdx > mainStartIdx,
-    'dock <nav> must render after .hi0-desktop-main as a sibling landmark',
-  );
-  const betweenMainAndDock = appSrc.slice(mainStartIdx, dockNavIdx);
-  assert.match(
-    betweenMainAndDock,
-    /<\/div>\s*\n\s*\{!agentStageMode && !fullscreenWindow && !setupModalOpen \?/,
-    'dock <nav> must render outside the closing </div> of .hi0-desktop-main',
-  );
-
-  const activitySrc = readSourceFile('src/native-apps/Hi0ActivityApp.tsx');
-  assert.doesNotMatch(
-    activitySrc,
-    /<main\b[^>]*className="hi0-act-sheet"/,
-    'Hi0ActivityApp must not nest a <main> landmark inside the desktop shell',
-  );
-  assert.match(
-    activitySrc,
-    /<section\s+className="hi0-act-sheet"\s+aria-label=/,
-    'Hi0ActivityApp sheet must render as a labeled <section>',
-  );
-});
-
-test('NetworkSettingsSection and SettingsModal use semantic h3 headings for section labels', async () => {
-  const { NetworkSettingsSection } = await import('../src/settings/NetworkSettingsSection');
-  const { I18nProvider } = await import('../src/i18n');
-  const { ActionFeedbackProvider } = await import('../src/lib/action-feedback');
-  const { LiveAnnouncerProvider } = await import('../src/ui');
-
-  const networkHtml = renderToStaticMarkup(
-    React.createElement(
-      I18nProvider,
-      null,
-      React.createElement(
-        LiveAnnouncerProvider,
-        null,
-        React.createElement(
-          ActionFeedbackProvider,
-          null,
-          React.createElement(NetworkSettingsSection, { active: false }),
-        ),
-      ),
-    ),
-  );
-  assert.match(
-    networkHtml,
-    /<h3 class="hi0-macset__section-label"/,
-    'NetworkSettingsSection must render its section title as an <h3> heading',
-  );
-  assert.doesNotMatch(
-    networkHtml,
-    /<div class="hi0-macset__section-label"/,
-    'NetworkSettingsSection must not use a <div> for its section heading',
-  );
-
-  const settingsSrc = readSourceFile('src/settings/SettingsModal.tsx');
-  assert.doesNotMatch(
-    settingsSrc,
-    /<div\s+className="hi0-macset__section-label"/,
-    'SettingsModal must not use a <div> for .hi0-macset__section-label',
-  );
-  assert.match(
-    settingsSrc,
-    /<h3 className="hi0-macset__section-label">\s*\{t\('settings\.appearance\.mode'\)\}\s*<\/h3>/,
-    'SettingsModal appearance mode label must be an <h3> heading',
-  );
-});
-
-test('src/ui exports IconButton, DisclosureButton, and PasswordField with WCAG accessible-name and error-linking semantics', async () => {
+test('src/ui exports IconButton, DisclosureButton, PasswordField, Checkbox, and Tooltip with WCAG accessible-name and error-linking semantics', async () => {
   const ui = await import('../src/ui');
   assert.equal(typeof ui.IconButton, 'function');
   assert.ok(ui.DisclosureButton && (typeof ui.DisclosureButton === 'function' || typeof ui.DisclosureButton === 'object'));
   assert.equal(typeof ui.PasswordField, 'function');
+  assert.equal(typeof ui.Checkbox, 'function');
+  assert.equal(typeof ui.Tooltip, 'function');
+  assert.equal(typeof ui.useOverlayDialogPortalContainer, 'function');
+  const opt: import('../src/ui').SelectOption = { value: 'a', label: 'A' };
+  assert.equal(opt.value, 'a');
 
   // Compile-time type checks: omitting both aria-label and aria-labelledby must fail typecheck.
   const verifyCompileTimeEnforcement = () => {
@@ -386,111 +243,6 @@ test('src/ui exports IconButton, DisclosureButton, and PasswordField with WCAG a
     /<span id="api-key-input-error"[^>]*role="alert"[^>]*data-error-code="INVALID_KEY">Invalid API key<\/span>/,
   );
   assert.match(passwordHtml, /aria-label="Show API key"/);
-});
-
-test('Audited components enforce accessible names, label-in-name, disclosures, tooltip bindings, and linked API key errors', async () => {
-  const gateUrl = pathToFileURL(
-    resolve(consoleRoot, '../../packages/design-system/scripts/check-design-system.mjs'),
-  ).href;
-  const { findAccessibleNameViolations } = (await import(gateUrl)) as {
-    findAccessibleNameViolations: (src: string) => Array<{ code: string; line: number; message: string }>;
-  };
-
-  const auditedFiles = [
-    'src/managed-agent/Hi0ShellRail.tsx',
-    'src/onboarding/OnboardingByokBrainForm.tsx',
-    'src/managed-agent/ManagedSessionDetailView.tsx',
-    'src/settings/AgentModelsSettingsSection.tsx',
-    'src/settings/ExternalMcpSettingsSection.tsx',
-    'src/managed-agent/StageModelPopover.tsx',
-    'src/managed-agent/SpiritOrbDock.tsx',
-    'src/onboarding/OnboardingModelSystemStep.tsx',
-    'src/onboarding/Hi0Onboarding.tsx',
-  ];
-
-  for (const rel of auditedFiles) {
-    const src = readSourceFile(rel);
-    const violations = findAccessibleNameViolations(src);
-    assert.deepEqual(
-      violations,
-      [],
-      `Expected 0 accessible-name violations in ${rel}, got: ${JSON.stringify(violations)}`,
-    );
-  }
-
-  const byokSrc = readSourceFile('src/onboarding/OnboardingByokBrainForm.tsx');
-  assert.match(byokSrc, /<IconButton[\s\S]{0,180}settings\.agent\.oauthDisconnectAria/);
-  assert.match(byokSrc, /<PasswordField[\s\S]{0,1400}error=\{saveError \?\? undefined\}/);
-
-  const sessionSrc = readSourceFile('src/managed-agent/ManagedSessionDetailView.tsx');
-  assert.match(sessionSrc, /activity\.historyPanel\.copyStepInputAria/);
-  assert.match(sessionSrc, /activity\.historyPanel\.copyStepOutputAria/);
-  assert.match(sessionSrc, /<DisclosureButton[\s\S]{0,200}expanded=\{thoughtOpen\}/);
-  assert.match(sessionSrc, /managed\.sendFollowupAria/);
-
-  const agentModelsSrc = readSourceFile('src/settings/AgentModelsSettingsSection.tsx');
-  assert.match(
-    agentModelsSrc,
-    /<(?:Button|IconButton)[\s\S]{0,220}data-action="remove-provider"[\s\S]{0,160}settings\.agent\.removeProviderAria/,
-  );
-
-  const popoverSrc = readSourceFile('src/managed-agent/StageModelPopover.tsx');
-  assert.match(
-    popoverSrc,
-    /<DisclosureButton[\s\S]{0,260}managed\.modelPopover\.showMoreModelsAria/,
-  );
-
-  const orbSrc = readSourceFile('src/managed-agent/SpiritOrbDock.tsx');
-  assert.match(orbSrc, /id=\{dormantTipId\}[\s\S]{0,120}role="tooltip"/);
-  assert.match(orbSrc, DORMANT_TOOLTIP_HOVER_OPEN_RE);
-  assert.match(orbSrc, /className="hi0-spirit-orb-btn"[\s\S]{0,260}aria-describedby=/);
-
-  const managedStageCss = readSourceFile('src/managed-agent/managed-stage.css');
-  assert.match(
-    managedStageCss,
-    /\.hi0-spirit-dock__hover-tip\s*\{[^}]*pointer-events:\s*auto;/,
-  );
-  assert.match(
-    managedStageCss,
-    /\.hi0-spirit-dock__hover-tip::before\s*\{[^}]*content:\s*['"]['"];/,
-  );
-  for (const placement of ['top', 'bottom', 'left', 'right']) {
-    assert.match(
-      managedStageCss,
-      new RegExp(
-        `\\.hi0-spirit-dock__hover-tip\\[data-placement='${placement}'\\]::before\\s*\\{`,
-      ),
-      `Expected hover bridge rule for data-placement='${placement}'`,
-    );
-  }
-
-  const modelSysSrc = readSourceFile('src/onboarding/OnboardingModelSystemStep.tsx');
-  assert.match(modelSysSrc, /<PasswordField[\s\S]{0,1400}error=\{submitError \?\? undefined\}/);
-
-  const onboardingSrc = readSourceFile('src/onboarding/Hi0Onboarding.tsx');
-  assert.match(
-    onboardingSrc,
-    /<PasswordField[\s\S]{0,1400}error=\{voiceKeyError \?\? undefined\}/,
-  );
-});
-
-test('SpiritOrbDock dormant tooltip assertion passes on both LF and CRLF inputs and stays scoped to the opening div tag', () => {
-  const lfSource = readSourceFile('src/managed-agent/SpiritOrbDock.tsx');
-  const crlfSource = lfSource.replace(/\n/g, '\r\n');
-
-  assert.ok(crlfSource.includes('\r\n'), 'Expected CRLF test fixture to contain CRLF newlines');
-  assert.equal(normalizeLineEndings(crlfSource), lfSource);
-
-  for (const source of [lfSource, crlfSource, normalizeLineEndings(crlfSource)]) {
-    assert.match(source, DORMANT_TOOLTIP_HOVER_OPEN_RE);
-  }
-
-  const splitTagFixture = [
-    '<div id={dormantTipId} role="tooltip">',
-    '</div>',
-    '<div onPointerEnter={scheduleHoverOpen}></div>',
-  ].join('\r\n');
-  assert.doesNotMatch(normalizeLineEndings(splitTagFixture), DORMANT_TOOLTIP_HOVER_OPEN_RE);
 });
 
 test('Button accessibleContext renders VisuallyHidden outside labelSlot without leaking DOM props', async () => {

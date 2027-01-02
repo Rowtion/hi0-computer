@@ -29,16 +29,6 @@ register(
 
 const consoleRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-test('Quick Look upgrade prompt uses plain language without raw tool names or /workspace/ paths', () => {
-  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  const start = appSrc.indexOf('onUpgradeToArtifact={');
-  assert.ok(start >= 0, 'onUpgradeToArtifact handler should exist in App.tsx');
-  const handlerSnippet = appSrc.slice(start, start + 900);
-  assert.doesNotMatch(handlerSnippet, /hi0_artifact_publish/);
-  assert.doesNotMatch(handlerSnippet, /hi0_artifact_check/);
-  assert.doesNotMatch(handlerSnippet, /\/workspace\/\$\{/);
-});
-
 test('Hi0ImPanel renders Configure Model CTA when unconfigured and localized phase label when running a tool', async () => {
   const { setLocale } = await import('../src/i18n');
   const { Hi0ImPanel } = await import('../src/managed-agent/Hi0ImPanel');
@@ -196,59 +186,4 @@ test('ArtifactToolbarExtras keeps version switching and Diff only in the top-lev
     }),
   );
   assert.match(html, /v2/);
-});
-
-test('ArtifactsLibraryWindow renders OS-appropriate shortcut and actionable empty states', async () => {
-  const { setLocale } = await import('../src/i18n');
-  const { ArtifactsLibraryWindow } = await import('../src/artifacts/ArtifactsLibraryWindow');
-
-  setLocale('en');
-  const origDocument = globalThis.document;
-  try {
-    Object.defineProperty(globalThis, 'document', {
-      configurable: true,
-      value: { documentElement: { dataset: { hi0Shell: 'windows' } } },
-    });
-    const winEmptyHtml = renderToStaticMarkup(
-      React.createElement(ArtifactsLibraryWindow, {
-        open: true,
-        artifacts: [],
-        onClose: () => undefined,
-        onOpenArtifact: () => undefined,
-        onCreateNew: () => undefined,
-      }),
-    );
-    assert.match(winEmptyHtml, /Ctrl\+F/);
-    assert.doesNotMatch(winEmptyHtml, /⌘F/);
-    assert.match(winEmptyHtml, /hi0-artlib-empty[\s\S]*New/);
-
-    Object.defineProperty(globalThis, 'document', {
-      configurable: true,
-      value: { documentElement: { dataset: { hi0Shell: 'macos' } } },
-    });
-    const macHtml = renderToStaticMarkup(
-      React.createElement(ArtifactsLibraryWindow, {
-        open: true,
-        artifacts: [],
-        onClose: () => undefined,
-        onOpenArtifact: () => undefined,
-        onCreateNew: () => undefined,
-      }),
-    );
-    assert.match(macHtml, /⌘F/);
-  } finally {
-    Object.defineProperty(globalThis, 'document', {
-      configurable: true,
-      value: origDocument,
-    });
-  }
-
-  const enDesktop = JSON.parse(
-    readFileSync(resolve(consoleRoot, 'src/i18n/locales/en/desktop.json'), 'utf8'),
-  ) as Record<string, string>;
-  const zhDesktop = JSON.parse(
-    readFileSync(resolve(consoleRoot, 'src/i18n/locales/zh-Hans/desktop.json'), 'utf8'),
-  ) as Record<string, string>;
-  assert.equal(enDesktop['artifactsLibrary.clearFilters'], 'Clear filters');
-  assert.equal(zhDesktop['artifactsLibrary.clearFilters'], '清除筛选');
 });

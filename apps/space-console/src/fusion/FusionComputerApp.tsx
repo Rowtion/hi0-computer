@@ -4,8 +4,8 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import type { WindowEntry } from 'wland/client';
 import { findMatchingWindows, resolveWindowAppBadge } from '../app-catalog';
 import { WallpaperCredit, WallpaperLayer } from '../components/WallpaperLayer';
-import { useI18n } from '../i18n';
-import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
+import { applyHostSuggestedLocale, useI18n } from '../i18n';
+import { appendViewerTokenToUrl, hubFetch, updateMcpViewerToken } from '../lib/hub-auth';
 import { hubMutate } from '../lib/hub-mutation';
 import { useHubStatusAppSlice, useHubStatusPollingLifecycle } from '../stores/hub-status-store';
 import { syncCustomWallpaper, syncServerWallpaperState } from '../wallpapers';
@@ -69,8 +69,18 @@ function detectMacNativeWindow(): boolean {
   return (native.platform ?? 'macos') === 'macos';
 }
 
+function detectMcpEmbedMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (window.location.pathname === '/embed-desktop') return true;
+    return new URLSearchParams(window.location.search).get('mcp') === '1';
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Pure 16:10 "Zero's Computer" 5-layer Web Layer-Shell (`/?fusion=computer`):
+ * Pure 16:10 "Zero's Computer" 5-layer Web Layer-Shell (`/?fusion=computer`, `/`, and `/embed-desktop`):
  * - Layer 0 Background: Curated open-source Unsplash/Picsum wallpaper engine (`WallpaperLayer` + `WallpaperCredit`)
  * - Layer 1 Bottom: Sandboxed Sucrase-compiled TSX desktop widgets (`vantage-clock.tsx`)
  * - Layer 2 Windows: Unique real `WlandStage` (`wland.wasm`, compact `stageInsets`, real container `Thunar` & `HostBrowser`)
@@ -91,6 +101,7 @@ export function FusionComputerApp() {
   const audioToggleRef = useRef<(() => void) | null>(null);
   const hostBrowserOpenRef = useRef<((url?: string) => Promise<boolean>) | null>(null);
   const isMacNativeWindow = useMemo(() => detectMacNativeWindow(), []);
+  const mcpEmbedMode = useMemo(() => detectMcpEmbedMode(), []);
 
   const isExplicitHumanControl =
     control.controlState === 'AWAITING_HUMAN' ||
@@ -118,6 +129,46 @@ export function FusionComputerApp() {
     if (raw) return raw;
     return resolveWindowAppBadge(active.appId, hubStatus.apps, active.title, locale).label;
   }, [hubStatus.apps, locale, windows]);
+
+  useEffect(() => {
+    if (!mcpEmbedMode) return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const queryLocale = params.get('locale');
+      if (queryLocale) applyHostSuggestedLocale(queryLocale);
+      if (params.has('token')) {
+        params.delete('token');
+        const nextSearch = params.toString();
+        window.history.replaceState(
+          null,
+          '',
+          `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`,
+        );
+      }
+    } catch {
+      // Ignore invalid query string
+    }
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'hi0-mcp-console-ready' }, '*');
+      }
+    } catch {
+      // Ignore cross-origin postMessage failures
+    }
+    const onHostMessage = (ev: MessageEvent) => {
+      if (ev.source !== window.parent) return;
+      const msg = ev.data as { type?: unknown; locale?: unknown; viewerToken?: unknown } | null;
+      if (!msg || typeof msg !== 'object' || msg.type !== 'hi0-mcp-host-context') return;
+      if (typeof msg.locale === 'string' && msg.locale.trim()) {
+        applyHostSuggestedLocale(msg.locale.trim());
+      }
+      if (typeof msg.viewerToken === 'string' && msg.viewerToken.trim()) {
+        updateMcpViewerToken(msg.viewerToken.trim());
+      }
+    };
+    window.addEventListener('message', onHostMessage);
+    return () => window.removeEventListener('message', onHostMessage);
+  }, [mcpEmbedMode]);
 
   useEffect(() => {
     let cancelled = false;

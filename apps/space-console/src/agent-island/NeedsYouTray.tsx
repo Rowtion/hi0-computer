@@ -1,3 +1,4 @@
+import './dynamic-island-morph.css';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronUp, Hand, LockOpen, ShieldAlert, Wrench, X } from 'lucide-react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';

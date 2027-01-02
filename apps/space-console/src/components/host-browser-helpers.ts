@@ -9,7 +9,6 @@ import {
   onMcpViewerTokenChange,
   requestMcpViewerTokenRefresh,
 } from '../lib/hub-auth';
-import { hubMutate } from '../lib/hub-mutation';
 import {
   computeReconnectDelayMs as computeSharedReconnectDelayMs,
   ReconnectingWebSocket,
@@ -77,17 +76,6 @@ export interface HostBrowserCursorMessage {
   client?: string;
   targetId?: string;
   ts: number;
-}
-
-/**
- * Synchronize the user's active Virtual Desktop focus (`session:<id>`, `client:<id>`, `home`, or `null`)
- * to Hub's HostBrowserManager so background desktops never hijack the active screencast tab.
- */
-export async function syncHostBrowserViewerFocus(ownerKey: string | null): Promise<void> {
-  await hubMutate('/api/browser/viewer-focus', {
-    method: 'POST',
-    json: { ownerKey },
-  });
 }
 
 export interface ContainedRect {

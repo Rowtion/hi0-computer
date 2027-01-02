@@ -12,9 +12,6 @@ export const DAWN_ABYSS_GREETING_BEAT_MS = 3_200;
 /** Bounded wait in `abyss` before allowing non-speech dawn reveal if Live Voice never starts speaking (ms). */
 export const DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS = 8_000;
 
-/** Quiet pause in `docked_missions` before gently hinting at the try-me mission capsules (ms). */
-export const DOCKED_QUIET_PAUSE_MS = 6_500;
-
 interface DawnReadinessInput {
   phase: VoiceBootstrapPhase;
   runtimeReady: boolean;
@@ -280,20 +277,6 @@ export function resolveBootstrapEscapeAction(input: {
     return 'return_to_onboarding';
   }
   return 'complete';
-}
-
-/**
- * Returns true when transitioning from Act 2 (`revealing`) to Act 3 (`docked_missions`)
- * with a ready runtime and onboarding completion has not yet been persisted for this run.
- */
-export function shouldPersistOnboardingOnPhaseChange(input: {
-  prevPhase: VoiceBootstrapPhase;
-  nextPhase: VoiceBootstrapPhase;
-  runtimeReady: boolean;
-  alreadyPersisted: boolean;
-}): boolean {
-  if (input.alreadyPersisted || !input.runtimeReady) return false;
-  return input.prevPhase === 'revealing' && input.nextPhase === 'docked_missions';
 }
 
 interface DockedMissionUserCaptionLike {

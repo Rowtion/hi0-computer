@@ -1,9 +1,5 @@
 import type { LiveActivityEntry } from '../types/activity';
 import { formatDate, formatTime, t, type LocaleId } from '../i18n';
-import { extractFileExtension } from '../lib/file-types';
-import { normalizeWorkspaceRel } from '../lib/outputs-model';
-
-export { normalizeWorkspaceRel };
 
 export interface ActivityOsUserSummary {
   id: string;
@@ -95,10 +91,6 @@ export function selectRegisteredActivityAgents(
     if (a.working !== b.working) return a.working ? -1 : 1;
     return b.lastSeenAt - a.lastSeenAt;
   });
-}
-
-export function extOfName(name: string): string {
-  return extractFileExtension(name);
 }
 
 export function formatByteSize(bytes: number): string {
@@ -215,66 +207,4 @@ export function parseDelimitedRowsBounded(
     totalRows,
     truncatedRows: totalRows > rows.length,
   };
-}
-
-export interface SnippetHighlightSegment {
-  text: string;
-  match: boolean;
-}
-
-const CJK_RUN_RE =
-  /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+/g;
-const LATIN_TOKEN_RE = /[A-Za-z0-9][A-Za-z0-9_.-]{0,47}/g;
-
-export function splitSnippetHighlights(
-  snippet: string,
-  query: string,
-): SnippetHighlightSegment[] {
-  if (!snippet) return [];
-  const cleanQuery = query.trim().slice(0, 200);
-  if (!cleanQuery) return [{ text: snippet, match: false }];
-
-  const rawTerms: string[] = [cleanQuery, ...cleanQuery.split(/\s+/).filter(Boolean)];
-  for (const match of cleanQuery.matchAll(LATIN_TOKEN_RE)) {
-    const tok = (match[0] ?? '').replace(/^[._-]+|[._-]+$/g, '');
-    if (tok.length >= 1) rawTerms.push(tok);
-  }
-  for (const match of cleanQuery.matchAll(CJK_RUN_RE)) {
-    const run = match[0] ?? '';
-    if (!run) continue;
-    rawTerms.push(run);
-    const chars = Array.from(run);
-    if (chars.length === 1) {
-      rawTerms.push(chars[0]!);
-    } else {
-      for (let i = 0; i < chars.length - 1; i += 1) {
-        rawTerms.push(`${chars[i]!}${chars[i + 1]!}`);
-      }
-    }
-  }
-
-  const uniqueTerms: string[] = [];
-  const seen = new Set<string>();
-  for (const term of rawTerms) {
-    const key = term.toLowerCase();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    uniqueTerms.push(term);
-    if (uniqueTerms.length >= 32) break;
-  }
-  if (uniqueTerms.length === 0) return [{ text: snippet, match: false }];
-
-  uniqueTerms.sort((a, b) => b.length - a.length);
-  const pattern = uniqueTerms
-    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    .join('|');
-  const re = new RegExp(`(${pattern})`, 'gi');
-  const parts = snippet.split(re);
-  const segments: SnippetHighlightSegment[] = [];
-  for (let i = 0; i < parts.length; i += 1) {
-    const part = parts[i];
-    if (!part) continue;
-    segments.push({ text: part, match: i % 2 === 1 });
-  }
-  return segments.length > 0 ? segments : [{ text: snippet, match: false }];
 }

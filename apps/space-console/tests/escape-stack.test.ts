@@ -404,53 +404,6 @@ test('Coordinator ignores defaultPrevented Escape, IME composing Escape, and non
   unsub();
 });
 
-test('Desktop overlay components route Escape exclusively through useEscapeLayer and drop overlayAboveActive', () => {
-  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  const nativeMgrSrc = readFileSync(resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'), 'utf8');
-  const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
-  const quickLookSrc = readFileSync(resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'), 'utf8');
-  const companionSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/RightCompanionDrawer.tsx'), 'utf8');
-  const ctxMenuSrc = readFileSync(resolve(consoleRoot, 'src/SystemContextMenu.tsx'), 'utf8');
-
-  // All six surfaces register with useEscapeLayer + matching priority
-  assert.match(appSrc, /useEscapeLayer\(\s*launcherOpen && !launcherInteractionBlocked,\s*ESCAPE_LAYER_PRIORITY\.LAUNCHER/);
-  assert.match(nativeMgrSrc, /useEscapeLayer\(isOpen,\s*ESCAPE_LAYER_PRIORITY\.ACTIVITY/);
-  assert.match(settingsSrc, /useEscapeLayer\(\s*open && clearBrowserConfirmOpen,\s*ESCAPE_LAYER_PRIORITY\.SETTINGS_CONFIRM/);
-  assert.match(settingsSrc, /useEscapeLayer\(\s*open && resetConfirmOpen,\s*ESCAPE_LAYER_PRIORITY\.SETTINGS_CONFIRM/);
-  assert.match(settingsSrc, /useEscapeLayer\(open,\s*ESCAPE_LAYER_PRIORITY\.SETTINGS_MODAL/);
-  assert.match(quickLookSrc, /useEscapeLayer\(Boolean\(activeMeta\) && !deleteConfirmOpen,\s*ESCAPE_LAYER_PRIORITY\.QUICK_LOOK/);
-  assert.match(companionSrc, /useEscapeLayer\(open,\s*ESCAPE_LAYER_PRIORITY\.AGENT_ACTIVITY_DRAWER/);
-  assert.match(ctxMenuSrc, /useEscapeLayer\(Boolean\(menu\),\s*ESCAPE_LAYER_PRIORITY\.SYSTEM_CONTEXT_MENU/);
-
-  // No independent Escape keydown checks remain in the six migrated components
-  for (const [name, src] of [
-    ['App.tsx', appSrc],
-    ['NativeAppManager.tsx', nativeMgrSrc],
-    ['SettingsModal.tsx', settingsSrc],
-    ['SpaceQuickLookOverlay.tsx', quickLookSrc],
-    ['RightCompanionDrawer.tsx', companionSrc],
-    ['SystemContextMenu.tsx', ctxMenuSrc],
-  ] as const) {
-    assert.doesNotMatch(
-      src,
-      /ev\.key\s*===\s*['"]Escape['"]/,
-      `${name} must not retain an independent Escape keydown handler`,
-    );
-  }
-
-  // Manual overlayAboveActive prop is removed
-  assert.doesNotMatch(nativeMgrSrc, /overlayAboveActive/);
-  assert.doesNotMatch(appSrc, /overlayAboveActive/);
-
-  // Non-Escape keyboard shortcuts remain intact while windowed system apps route Escape solely through useEscapeLayer
-  assert.match(appSrc, /ev\.key\.toLowerCase\(\) === 'k'/);
-  assert.match(settingsSrc, /<SystemWindow\b/);
-  assert.match(quickLookSrc, /<SystemWindow\b/);
-  assert.match(quickLookSrc, /ev\.key === 'ArrowLeft'/);
-  assert.match(nativeMgrSrc, /ev\.key\.toLowerCase\(\) === 'f'/);
-  assert.match(ctxMenuSrc, /<DropdownMenu\.Root/);
-});
-
 test('Migrated desktop surfaces unwind strictly from SystemContextMenu down to BrowserWindow', () => {
   const target = new FakeEventTarget();
   const stack = createEscapeStack(target);
@@ -505,60 +458,6 @@ test('Migrated desktop surfaces unwind strictly from SystemContextMenu down to B
     'widget-slot-picker',
     'browser-window',
   ]);
-});
-
-test('All five newly migrated components use useEscapeLayer with zero raw window Escape listeners', () => {
-  const browserSrc = readFileSync(resolve(consoleRoot, 'src/components/Hi0BrowserWindow.tsx'), 'utf8');
-  const cardSrc = readFileSync(resolve(consoleRoot, 'src/components/SpatialDeliverableCard.tsx'), 'utf8');
-  const dockSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'), 'utf8');
-  const widgetSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/DesktopWidgetLayer.tsx'), 'utf8');
-  const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
-
-  // Every migrated surface registers via useEscapeLayer with its priority band
-  assert.match(browserSrc, /useEscapeLayer\(\s*Boolean\(contextMenu\),\s*ESCAPE_LAYER_PRIORITY\.BROWSER_CONTEXT_MENU/);
-  assert.match(browserSrc, /useEscapeLayer\([\s\S]*?ESCAPE_LAYER_PRIORITY\.BROWSER_WINDOW/);
-  assert.match(cardSrc, /useEscapeLayer\(\s*menuOpen,\s*ESCAPE_LAYER_PRIORITY\.DELIVERABLE_MENU/);
-  assert.match(cardSrc, /useEscapeLayer\(\s*!isTile && !menuOpen,\s*ESCAPE_LAYER_PRIORITY\.DELIVERABLE_FOCUS/);
-  assert.match(dockSrc, /useEscapeLayer\(\s*isBootstrapActive,\s*ESCAPE_LAYER_PRIORITY\.VOICE_BOOTSTRAP/);
-  assert.match(dockSrc, /useEscapeLayer\([\s\S]*?ESCAPE_LAYER_PRIORITY\.SPIRIT_ORB_DOCK/);
-  assert.match(widgetSrc, /useEscapeLayer\(\s*Boolean\(slotPickerWidgetId\),\s*ESCAPE_LAYER_PRIORITY\.WIDGET_SLOT_PICKER/);
-  assert.match(onboardingSrc, /useEscapeLayer\(\s*open,\s*ESCAPE_LAYER_PRIORITY\.ONBOARDING/);
-  assert.match(onboardingSrc, /hasHigherEscapeLayer\(ESCAPE_LAYER_PRIORITY\.ONBOARDING\)/);
-
-  // None of the five components register a raw window keydown listener handling Escape
-  const rawWindowEscapeRe = /const\s+on\w*Key\w*\s*=\s*\([^)]*\)\s*=>\s*\{[\s\S]*?['"]Escape['"][\s\S]*?window\.addEventListener\(\s*['"]keydown['"]/m;
-  for (const [name, src] of [
-    ['Hi0BrowserWindow.tsx', browserSrc],
-    ['SpatialDeliverableCard.tsx', cardSrc],
-    ['SpiritOrbDock.tsx', dockSrc],
-    ['DesktopWidgetLayer.tsx', widgetSrc],
-    ['Hi0Onboarding.tsx', onboardingSrc],
-  ] as const) {
-    assert.doesNotMatch(
-      src,
-      rawWindowEscapeRe,
-      `${name} must not register a raw window keydown listener for Escape`,
-    );
-  }
-
-  // SpatialDeliverableCard, SpiritOrbDock, and DesktopWidgetLayer have zero raw Escape checks
-  for (const [name, src] of [
-    ['SpatialDeliverableCard.tsx', cardSrc],
-    ['SpiritOrbDock.tsx', dockSrc],
-    ['DesktopWidgetLayer.tsx', widgetSrc],
-  ] as const) {
-    assert.doesNotMatch(
-      src,
-      /ev\.key\s*[!=]==\s*['"]Escape['"]/,
-      `${name} must not retain an independent Escape keydown check`,
-    );
-  }
-
-  // Non-Escape keyboard shortcuts remain intact in Hi0BrowserWindow and SpiritOrbDock
-  assert.match(browserSrc, /ev\.key === 'Tab'/);
-  assert.match(browserSrc, /if \(k === 'l'\)/);
-  assert.match(browserSrc, /ev\.code === 'ArrowLeft'/);
-  assert.match(dockSrc, /keyLower === 'k' \|\| keyLower === 'j'/);
 });
 
 test('Programmatic stack.dispatch() unwinds overlays by priority and yields when empty or handler returns false', () => {
@@ -691,64 +590,4 @@ test('Programmatic stack.dispatch() enforces data-keyboard-captured and Radix po
       (globalThis as { document?: unknown }).document = prevDocument;
     }
   }
-});
-
-test('ArtifactsLibraryWindow registers ARTIFACTS_LIBRARY (4235) and unwinds after Settings, Companion, QuickLook, and SpiritOrbDock', () => {
-  const artLibSrc = readFileSync(
-    resolve(consoleRoot, 'src/artifacts/ArtifactsLibraryWindow.tsx'),
-    'utf8',
-  );
-
-  // ArtifactsLibraryWindow uses SystemWindow with ARTIFACTS_LIBRARY escape layer priority (4235)
-  assert.match(artLibSrc, /<SystemWindow\b/);
-  assert.equal(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, 4235);
-
-  // Ranks strictly below SettingsModal, RightCompanionDrawer (AGENT_ACTIVITY_DRAWER), QuickLook, and SpiritOrbDock
-  assert.ok(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);
-  assert.ok(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);
-  assert.ok(ESCAPE_LAYER_PRIORITY.QUICK_LOOK > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);
-  assert.ok(ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);
-
-  // Component registers ARTIFACTS_LIBRARY (not LAUNCHER)
-  assert.match(artLibSrc, /useEscapeLayer\(open,\s*ESCAPE_LAYER_PRIORITY\.ARTIFACTS_LIBRARY/);
-  assert.doesNotMatch(artLibSrc, /ESCAPE_LAYER_PRIORITY\.LAUNCHER/);
-
-  // Escape stack dismisses all higher overlays before ArtifactsLibraryWindow
-  const target = new FakeEventTarget();
-  const stack = createEscapeStack(target);
-  const dismissed: string[] = [];
-
-  const unsubArtLib = stack.register(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, () => {
-    dismissed.push('artifacts-library');
-    unsubArtLib();
-  });
-  const unsubSpirit = stack.register(ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK, () => {
-    dismissed.push('spirit-orb-dock');
-    unsubSpirit();
-  });
-  const unsubQuickLook = stack.register(ESCAPE_LAYER_PRIORITY.QUICK_LOOK, () => {
-    dismissed.push('quick-look');
-    unsubQuickLook();
-  });
-  const unsubCompanion = stack.register(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, () => {
-    dismissed.push('right-companion');
-    unsubCompanion();
-  });
-  const unsubSettings = stack.register(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
-    dismissed.push('settings-modal');
-    unsubSettings();
-  });
-
-  for (let i = 0; i < 5; i += 1) {
-    const res = dispatchKey(target, 'Escape');
-    assert.equal(res.defaultPrevented, true);
-  }
-
-  assert.deepEqual(dismissed, [
-    'settings-modal',
-    'right-companion',
-    'quick-look',
-    'spirit-orb-dock',
-    'artifacts-library',
-  ]);
 });

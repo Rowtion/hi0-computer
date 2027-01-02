@@ -1,13 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import test from 'node:test';
 import {
   isWaylandDisplayPaused,
   shouldConnectWaylandDisplay,
 } from '../src/lib/display-lifecycle';
-
-const consoleRoot = resolve(import.meta.dirname, '..');
 
 test('shouldConnectWaylandDisplay gates /ws/display on VM pause and resumes once waylandReady returns', () => {
   // Initial boot before Wayland has ever been ready
@@ -146,73 +142,5 @@ test('shouldConnectWaylandDisplay preserves reconnect behavior for unexpected wl
       awaitingResumeReady: false,
     }),
     false,
-  );
-});
-
-test('App passes vmLifecycleState and WlandStage gates /ws/display, retry state, and status pills on pause', () => {
-  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
-
-  assert.match(
-    appSrc,
-    /<WlandStage[\s\S]*?vmLifecycleState=\{hubStatus\.vmLifecycleState\}/,
-    'App.tsx must pass hubStatus.vmLifecycleState to WlandStage',
-  );
-
-  assert.match(
-    stageSrc,
-    /vmLifecycleState\?:\s*VmLifecycleState/,
-    'WlandStageProps must accept vmLifecycleState',
-  );
-  assert.match(
-    stageSrc,
-    /const displayPaused = isWaylandDisplayPaused\(\{/,
-    'WlandStage must compute displayPaused via isWaylandDisplayPaused',
-  );
-  assert.match(
-    stageSrc,
-    /const shouldConnectDisplay = shouldConnectWaylandDisplay\(\{/,
-    'WlandStage must compute shouldConnectDisplay via shouldConnectWaylandDisplay',
-  );
-  assert.match(
-    stageSrc,
-    /if \(!el \|\| !shouldConnectDisplay\) return;/,
-    'WlandStage /ws/display effect must gate on shouldConnectDisplay',
-  );
-  assert.match(
-    stageSrc,
-    /\}, \[shouldConnectDisplay, reconnectTick, clientId\]\);/,
-    'WlandStage /ws/display effect dependencies must include shouldConnectDisplay',
-  );
-  assert.match(
-    stageSrc,
-    /if \(!displayPaused\) return;\s*retryCountRef\.current = 0;\s*setTakenOver\(false\);/,
-    'WlandStage must reset retryCountRef and takenOver when entering displayPaused',
-  );
-  assert.match(
-    stageSrc,
-    /const stageStatusNotice = bootstrapIssue \|\| hideWaylandDisplayPill \|\| displayPaused/,
-    'WlandStage must suppress stageStatusNotice screen-reader announcements while displayPaused',
-  );
-  assert.match(
-    stageSrc,
-    /linkStatus === 'error' && !hideWaylandDisplayPill && !displayPaused/,
-    'WlandStage must hide the Reconnect error pill while displayPaused',
-  );
-  assert.match(
-    stageSrc,
-    /linkStatus === 'reconnecting' && !hideWaylandDisplayPill && !displayPaused/,
-    'WlandStage must hide the reconnecting status pill while displayPaused',
-  );
-  // Guardrails: preserve backoff reconnect escalation and takenOver handling
-  assert.match(
-    stageSrc,
-    /setLinkStatus\(retryCountRef\.current >= 5 \? 'error' : 'reconnecting'\)/,
-    'WlandStage must preserve 5-retry escalation to error status when VM is running',
-  );
-  assert.match(
-    stageSrc,
-    /if \(ev\.takenOver\) \{\s*setTakenOver\(true\);\s*setLinkStatus\('error'\);/,
-    'WlandStage must preserve takenOver handling',
   );
 });

@@ -20,7 +20,6 @@ import {
   useLiveDuplexVoice,
   type LiveVoiceDesktopSpawnedInfo,
 } from './useLiveDuplexVoice';
-import { registerLiveVoiceRuntimeBridge } from './live-voice-bridge-registry';
 
 export interface LiveVoiceRuntimeState {
   active: boolean;
@@ -228,5 +227,3 @@ export function LiveVoiceRuntimeBridge({
     </>
   );
 }
-
-registerLiveVoiceRuntimeBridge(LiveVoiceRuntimeBridge);

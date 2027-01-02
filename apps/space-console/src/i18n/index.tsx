@@ -134,7 +134,7 @@ function syncEnvironmentLocale(locale: LocaleId, writeStorage = true): void {
  * should apply. Never overrides an explicit user-saved or Hub-persisted Hi0 locale, and never lets
  * an English-only host IDE fallback clobber a Chinese browser/OS environment before preferences save.
  */
-export function shouldApplyHostSuggestedLocale(opts: {
+function shouldApplyHostSuggestedLocale(opts: {
   suggestedLocale: string | null | undefined;
   hasStoredLocale: boolean;
   hasHubPersistedLocale: boolean;
@@ -264,7 +264,7 @@ const LINUX_FOLDER_LABEL: Record<LocaleId, string> = {
   en: 'Folder',
 };
 
-export function adaptTextForHostOs(
+function adaptTextForHostOs(
   text: string,
   locale: LocaleId,
   hostOsOverride?: ClientHostOs,

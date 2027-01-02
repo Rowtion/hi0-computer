@@ -282,14 +282,6 @@ export function useLiveHierarchies(): readonly LiveActivityHierarchy[] {
   );
 }
 
-export function useActivitySummaryMeta(): ActivitySummaryMeta {
-  return useSyncExternalStore(
-    subscribeActivityStructural,
-    getActivitySummaryMetaSnapshot,
-    getActivitySummaryMetaSnapshot,
-  );
-}
-
 /**
  * Subscribes only to the live `outputTail` buffer for a single `actionId`.
  * Pass `null` / `undefined` to disable subscription (e.g. when a step card is collapsed).

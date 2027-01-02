@@ -6,8 +6,6 @@ const PICSUM_ORIGIN = 'https://picsum.photos';
 const WALLPAPER_CACHE_NAME = 'hi0-wallpaper-v4';
 const MAX_CACHED_PHOTOS = 8;
 const PHOTO_MAX_DIMENSION = 3840;
-const THUMB_W = 560;
-const THUMB_H = 350;
 const LIGHT_LUMA_THRESHOLD = 0.52;
 
 const PREFS_KEY = 'hi0.wallpaper.v3';
@@ -327,10 +325,6 @@ export function photoUrl(id: string, w: number, h: number): string {
   return `${PICSUM_ORIGIN}/id/${encodeURIComponent(id)}/${w}/${h}.jpg`;
 }
 
-export function thumbUrl(id: string): string {
-  return photoUrl(id, THUMB_W, THUMB_H);
-}
-
 export function photoCreditUrl(photo: WallpaperPhoto): string {
   return `https://unsplash.com/photos/${encodeURIComponent(photo.src)}`;
 }
@@ -485,10 +479,6 @@ function commitPrefs(patch: Partial<WallpaperPrefs>): void {
   const nextPrefs = { ...state.prefs, ...patch };
   patchState({ prefs: nextPrefs });
   writeSavedPrefs(nextPrefs);
-}
-
-export function getWallpaperState(): WallpaperState {
-  return state;
 }
 
 function subscribeWallpaper(listener: () => void): () => void {
@@ -701,7 +691,7 @@ async function refreshCachedPhotosList(): Promise<WallpaperPhoto[]> {
   }
 }
 
-export async function getCachedPhotoBlob(
+async function getCachedPhotoBlob(
   photoId: string,
 ): Promise<{ photo: WallpaperPhoto; blob: Blob; width: number; height: number } | null> {
   try {
@@ -1111,44 +1101,6 @@ export async function selectWallpaper(selection: WallpaperSelection): Promise<vo
     if (seq === loadSeq) {
       patchState({ pending: null });
     }
-  }
-}
-
-export async function nextRandomWallpaper(): Promise<void> {
-  if (state.prefs.selection.kind !== 'random') {
-    commitPrefs({ selection: { kind: 'random' } });
-  }
-  await rollRandom(false);
-}
-
-/**
- * Quietly ensures a curated high-res scenic photograph is loaded behind the dark veil
- * during first-boot awakening when wallpaper mode is `random` and only an offline fallback is shown.
- */
-export async function ensureScenicWallpaperLoaded(): Promise<void> {
-  if (state.prefs.selection.kind !== 'random') return;
-  if (state.shown && state.shown.kind === 'photo' && !state.shown.isFallback) return;
-  await rollRandom(true);
-}
-
-export async function loadMorePhotos(): Promise<void> {
-  if (state.moreBusy) return;
-  if (!isNavigatorOnline()) {
-    patchState({ error: t('wallpaper.error.offlineMore') });
-    return;
-  }
-  patchState({ moreBusy: true, error: null });
-  try {
-    const page = 1 + Math.floor(Math.random() * 33);
-    const res = await fetch(`${PICSUM_ORIGIN}/v2/list?page=${page}&limit=30`, plainRequest(15_000));
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const known = new Set(CURATED_PHOTOS.map((p) => p.id));
-    const parsed = parsePicsumList(await res.json()).filter((p) => !known.has(p.id)).slice(0, 12);
-    patchState({ more: parsed });
-  } catch {
-    patchState({ error: t('wallpaper.error.galleryUnavailableMore') });
-  } finally {
-    patchState({ moreBusy: false });
   }
 }
 

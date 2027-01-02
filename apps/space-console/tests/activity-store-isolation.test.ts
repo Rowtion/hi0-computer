@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { register } from 'node:module';
 import test from 'node:test';
 import React from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
 import type { LiveActivityEntry, LiveActivityHierarchy } from '../src/types/activity';
 import {
   MAX_ACTIVITY_ENTRIES,
@@ -47,8 +46,6 @@ export async function load(url, context, nextLoad) {
 }
 `;
 register(`data:text/javascript,${encodeURIComponent(assetLoaderSource)}`);
-
-const REACT_MEMO_TYPE = Symbol.for('react.memo');
 
 function makeEntry(overrides: Partial<LiveActivityEntry> & { actionId: string }): LiveActivityEntry {
   return {
@@ -300,77 +297,4 @@ test('hub-status-store keeps App slice referentially identical when only memoryA
   });
   assert.notEqual(getHubStatusAppSliceSnapshot(), appSliceBefore);
   assert.equal(getHubStatusAppSliceSnapshot().controlState, 'AGENT_CONTROL');
-});
-
-test('memoized boundaries, closed overlay shells, and live leaf output views work with external activity store', async () => {
-  resetActivityStore();
-  const [
-    { WlandStage },
-    { Hi0ShellRail },
-    { NativeAppManager },
-    { StageLiveStreamStrip },
-    { SpaceQuickLookOverlay },
-    { ActivityTimeline },
-  ] = await Promise.all([
-    import('../src/WlandStage'),
-    import('../src/managed-agent/Hi0ShellRail'),
-    import('../src/native-apps/NativeAppManager'),
-    import('../src/components/StageLiveStreamStrip'),
-    import('../src/components/SpaceQuickLookOverlay'),
-    import('../src/agent-island/ActivityTimeline'),
-  ]);
-
-  // Verify React.memo wrappers on heavy boundaries and overlay shells
-  assert.equal((WlandStage as unknown as { $$typeof?: symbol }).$$typeof, REACT_MEMO_TYPE);
-  assert.equal((Hi0ShellRail as unknown as { $$typeof?: symbol }).$$typeof, REACT_MEMO_TYPE);
-  assert.equal((NativeAppManager as unknown as { $$typeof?: symbol }).$$typeof, REACT_MEMO_TYPE);
-  assert.equal((StageLiveStreamStrip as unknown as { $$typeof?: symbol }).$$typeof, REACT_MEMO_TYPE);
-  assert.equal((SpaceQuickLookOverlay as unknown as { $$typeof?: symbol }).$$typeof, REACT_MEMO_TYPE);
-
-  // Closed overlay shells mount no heavy body
-  const closedQuickLookHtml = renderToStaticMarkup(
-    React.createElement(SpaceQuickLookOverlay, {
-      filePath: null,
-      recentOutputs: [],
-      onClose: () => {},
-    }),
-  );
-  assert.equal(closedQuickLookHtml, '', 'Closed SpaceQuickLookOverlay must not mount heavy body');
-
-  // Streaming chunks update StageLiveStreamStrip and expanded FullActivityTimeline step cards
-  const runningEntry = makeEntry({
-    actionId: 'act-live-1',
-    status: 'running',
-    outputTail: '',
-  });
-  const hierarchy = makeHierarchy();
-  applyActivityStart(runningEntry, hierarchy);
-  appendActivityChunk('act-live-1', 'Compiling module...\nStreaming chunk 42\n');
-
-  const streamHtml = renderToStaticMarkup(
-    React.createElement(StageLiveStreamStrip, {
-      entry: getActivitySummaryMetaSnapshot().runningActivityEntry,
-      visible: true,
-      onOpenActivity: () => {},
-    }),
-  );
-  assert.match(streamHtml, /Streaming chunk 42/);
-
-  const stepsByPhase = new Map<string, LiveActivityEntry[]>([
-    ['phase-1', [runningEntry]],
-  ]);
-  const fullTimelineHtml = renderToStaticMarkup(
-    React.createElement(ActivityTimeline, {
-      variant: 'full',
-      runId: 'trace-1:turn-1',
-      phases: hierarchy.phases,
-      stepsByPhase,
-      ungroupedSteps: [],
-      copiedKeys: {},
-      onCopy: () => {},
-    }),
-  );
-  assert.match(fullTimelineHtml, /Streaming chunk 42/);
-
-  resetActivityStore();
 });

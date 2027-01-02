@@ -1,15 +1,10 @@
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { getArtifactExportUrl } from '../artifacts/artifact-api';
 import { appendViewerTokenToUrl } from './hub-auth';
-import {
-  classifyWorkspaceFile,
-  extractFileExtension,
-  isImageFile,
-  type DeliverableKind,
-} from './file-types';
+import { classifyWorkspaceFile, extractFileExtension, type DeliverableKind } from './file-types';
 
 export type OutputTimeRange = 'all' | 'today' | 'yesterday' | 'earlier';
-export type OutputGallerySort = 'modified_desc' | 'modified_asc' | 'created_desc';
+type OutputGallerySort = 'modified_desc' | 'modified_asc' | 'created_desc';
 export type OutputCategoryFilter = 'all' | Exclude<DeliverableKind, 'code'>;
 
 export const UNASSIGNED_AGENT_ID = '__unassigned__';
@@ -39,19 +34,6 @@ export const DEFAULT_OUTPUTS_GALLERY_FILTERS: OutputsGalleryFilterState = {
 
 export function normalizeWorkspaceRel(p: string): string {
   return p.replace(/^\/workspace\/?/, '').replace(/^\/+/, '');
-}
-
-export function toWorkspaceDisplayPath(rawPath: string): string {
-  const clean = normalizeWorkspaceRel(rawPath);
-  if (clean.startsWith('host/') || clean.startsWith('projects/')) {
-    return `/${clean}`;
-  }
-  return `/workspace/${clean}`;
-}
-
-export function isImageOutputItem(item: Pick<LiveWorkspaceOutput, 'isDirectory' | 'name' | 'path' | 'previewPath'>): boolean {
-  if (item.isDirectory) return false;
-  return isImageFile(item.previewPath || item.name);
 }
 
 export function buildOutputThumbUrl(
@@ -202,7 +184,7 @@ export function filterAndSortGalleryOutputs(
   return { items, categoryCounts, totalNonDir: files.length };
 }
 
-export function deliverableBoardKind(name: string): Exclude<DeliverableKind, 'code'> {
+function deliverableBoardKind(name: string): Exclude<DeliverableKind, 'code'> {
   const kind = classifyWorkspaceFile(name).deliverableKind;
   return kind === 'code' ? 'doc' : kind;
 }

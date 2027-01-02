@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from 'react';
+import { useSyncExternalStore } from 'react';
 import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
 import type { ArtifactMetaPatch } from './artifact-api';
 
@@ -42,7 +42,6 @@ let archivedSnapshot: readonly ArtifactSummaryItem[] = EMPTY_ARTIFACTS;
 let hasFetched = false;
 let hasLoadedOnce = false;
 let hasFetchedArchived = false;
-let archivedLoading = false;
 let inflightRefresh: Promise<readonly ArtifactSummaryItem[]> | null = null;
 let inflightArchivedRefresh: Promise<readonly ArtifactSummaryItem[]> | null = null;
 const listeners = new Set<() => void>();
@@ -63,10 +62,6 @@ function getArtifactsListStateSnapshot(): ArtifactsListSnapshot {
 
 export function getArchivedArtifactsListSnapshot(): readonly ArtifactSummaryItem[] {
   return archivedSnapshot;
-}
-
-function getArchivedLoadingSnapshot(): boolean {
-  return archivedLoading;
 }
 
 export function buildAuthenticatedArtifactThumbUrl(
@@ -145,7 +140,6 @@ function retryArtifactsList(): Promise<readonly ArtifactSummaryItem[]> {
 
 async function refreshArchivedArtifactsList(): Promise<readonly ArtifactSummaryItem[]> {
   if (inflightArchivedRefresh) return inflightArchivedRefresh;
-  archivedLoading = true;
   emit();
   inflightArchivedRefresh = (async () => {
     try {
@@ -162,7 +156,6 @@ async function refreshArchivedArtifactsList(): Promise<readonly ArtifactSummaryI
     } catch {
       // Keep last known snapshot on transient network error
     } finally {
-      archivedLoading = false;
       inflightArchivedRefresh = null;
       emit();
     }
@@ -266,34 +259,6 @@ export function patchArtifactPinnedLocally(id: string, pinned: boolean): void {
   patchArtifactMetaLocally(id, { pinned });
 }
 
-export function patchArtifactArchivedLocally(id: string, archived: boolean): void {
-  const idx = storeSnapshot.items.findIndex((a) => a.id === id);
-  if (idx >= 0) {
-    const current = storeSnapshot.items[idx]!;
-    if (Boolean(current.archived) !== archived) {
-      const updated = { ...current, archived };
-      const next = storeSnapshot.items.slice();
-      next[idx] = updated;
-      storeSnapshot = { ...storeSnapshot, items: next };
-      if (archived) {
-        const archivedIdx = archivedSnapshot.findIndex((a) => a.id === id);
-        if (archivedIdx >= 0) {
-          const nextArch = archivedSnapshot.slice();
-          nextArch[archivedIdx] = updated;
-          archivedSnapshot = nextArch;
-        } else {
-          archivedSnapshot = [updated, ...archivedSnapshot];
-        }
-      } else if (archivedSnapshot.some((a) => a.id === id)) {
-        archivedSnapshot = archivedSnapshot.filter((a) => a.id !== id);
-      }
-      emit();
-    }
-    return;
-  }
-  patchArtifactMetaLocally(id, { archived });
-}
-
 export function upsertArtifactLocally(item: ArtifactSummaryItem): void {
   if (item.archived) {
     const idx = archivedSnapshot.findIndex((a) => a.id === item.id);
@@ -344,13 +309,6 @@ function subscribeArtifacts(listener: () => void): () => void {
   };
 }
 
-function subscribeArchivedStore(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
 export function useArtifactsList(): readonly ArtifactSummaryItem[] {
   return useSyncExternalStore(
     subscribeArtifacts,
@@ -378,29 +336,6 @@ export function useArtifactsListState(): {
   };
 }
 
-export function useArchivedArtifactsList(enabled: boolean): {
-  artifacts: readonly ArtifactSummaryItem[];
-  loading: boolean;
-} {
-  const artifacts = useSyncExternalStore(
-    subscribeArchivedStore,
-    getArchivedArtifactsListSnapshot,
-    getArchivedArtifactsListSnapshot,
-  );
-  const loading = useSyncExternalStore(
-    subscribeArchivedStore,
-    getArchivedLoadingSnapshot,
-    getArchivedLoadingSnapshot,
-  );
-
-  useEffect(() => {
-    if (!enabled || hasFetchedArchived || typeof window === 'undefined') return;
-    void refreshArchivedArtifactsList();
-  }, [enabled]);
-
-  return { artifacts, loading };
-}
-
 export function resetArtifactsListStoreForTest(): void {
   storeSnapshot = {
     items: EMPTY_ARTIFACTS,
@@ -411,7 +346,6 @@ export function resetArtifactsListStoreForTest(): void {
   hasFetched = false;
   hasLoadedOnce = false;
   hasFetchedArchived = false;
-  archivedLoading = false;
   inflightRefresh = null;
   inflightArchivedRefresh = null;
   emit();

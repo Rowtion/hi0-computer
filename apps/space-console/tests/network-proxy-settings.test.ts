@@ -4,8 +4,6 @@ import { register } from 'node:module';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import React from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
 
 const stubLoaderSource = `
 export async function load(url, context, nextLoad) {
@@ -23,48 +21,9 @@ register(`data:text/javascript,${encodeURIComponent(stubLoaderSource)}`);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = join(__dirname, '../src');
 
-test('SettingsModal network route renders Outbound Proxy hub-only traffic scope note', async () => {
-  const { SettingsModal } = await import('../src/settings/SettingsModal');
-  const { I18nProvider, loadI18nNamespace } = await import('../src/i18n');
-  const { LiveAnnouncerProvider } = await import('../src/ui');
-
-  await loadI18nNamespace('settings', 'en');
-
-  const html = renderToStaticMarkup(
-    React.createElement(
-      I18nProvider,
-      null,
-      React.createElement(
-        LiveAnnouncerProvider,
-        null,
-        React.createElement(SettingsModal, {
-          open: true,
-          onOpenChange: () => undefined,
-          requestedRoute: { route: 'network', seq: 1 },
-          theme: 'light',
-          onThemeChange: () => undefined,
-          customWallpaperUrl: null,
-          uploadingWallpaper: false,
-          onUploadWallpaper: () => undefined,
-          onRemoveCustomWallpaper: () => undefined,
-          resetting: false,
-          onResetVm: () => undefined,
-        }),
-      ),
-    ),
-  );
-
-  assert.match(html, /data-section="network-proxy"/);
-  assert.match(html, /data-testid="proxy-scope-note"/);
-  assert.match(
-    html,
-    /Applies to Hi0 Hub outbound requests \(AI models, updates, and connectors\)\. Sandbox traffic uses Network Policy above\./,
-  );
-});
-
 test('NetworkSettingsSection splits credentials with masked password input, dirty tracking, and Discard/Save controls', () => {
   const sectionSrc = readFileSync(join(SRC_DIR, 'settings/NetworkSettingsSection.tsx'), 'utf8');
-  const modalSrc = readFileSync(join(SRC_DIR, 'settings/SettingsModal.tsx'), 'utf8');
+  const fusionSettingsSrc = readFileSync(join(SRC_DIR, 'fusion/FusionSettingsApp.tsx'), 'utf8');
 
   // Split auth row with masked password input and Keep/Replace/Clear controls
   assert.match(sectionSrc, /data-testid="proxy-auth-row"/);
@@ -79,11 +38,6 @@ test('NetworkSettingsSection splits credentials with masked password input, dirt
   assert.match(sectionSrc, /data-action="discard-proxy-draft"/);
   assert.match(sectionSrc, /data-testid="proxy-unsaved-badge"/);
 
-  // SettingsModal guards close, Escape, and route navigation when Custom proxy changes are unsaved
-  assert.match(modalSrc, /onClose=\{requestCloseSettings\}/);
-  assert.match(modalSrc, /onProxyDirtyChange=\{setNetworkProxyDirty\}/);
-  assert.match(modalSrc, /data-testid="proxy-unsaved-confirm-dialog"/);
-  assert.match(modalSrc, /settings\.network\.proxyUnsavedConfirmStay/);
-  assert.match(modalSrc, /settings\.network\.proxyUnsavedConfirmDiscard/);
-  assert.match(modalSrc, /settings\.network\.proxyUnsavedConfirmSave/);
+  // FusionSettingsApp mounts LazyNetworkSettingsSection inside Advanced disclosure
+  assert.match(fusionSettingsSrc, /<LazyNetworkSettingsSection active=\{openDisclosures\.network\} \/>/);
 });

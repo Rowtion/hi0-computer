@@ -514,26 +514,14 @@ test('no openInFinder caller discards the returned boolean with bare void openIn
   );
 });
 
-test('optimistic state rollback and global ActionFeedbackProvider are wired across settings and desktop controls', () => {
+test('optimistic state rollback and global ActionFeedbackProvider are wired across settings and main entry', () => {
   const mainSrc = readFileSync(join(SRC_DIR, 'main.tsx'), 'utf8');
-  assert.match(mainSrc, /<ActionFeedbackProvider>/, 'main.tsx must wrap App in ActionFeedbackProvider');
+  assert.match(mainSrc, /<ActionFeedbackProvider>/, 'main.tsx must wrap Fusion routes in ActionFeedbackProvider');
 
   const networkSrc = readFileSync(join(SRC_DIR, 'settings/NetworkSettingsSection.tsx'), 'utf8');
   assert.match(networkSrc, /const prevMode = egressMode;/, 'saveNetworkPolicy must snapshot egressMode');
   assert.match(networkSrc, /const prevDomains = allowedDomains;/, 'saveNetworkPolicy must snapshot allowedDomains');
   assert.match(networkSrc, /setHubEgressMode\(prevMode\)/, 'saveNetworkPolicy must roll back hub egress mode');
-
-  const settingsModalSrc = readFileSync(join(SRC_DIR, 'settings/SettingsModal.tsx'), 'utf8');
-  assert.match(settingsModalSrc, /const prevLocale = locale;/, 'handleSelectLanguage must snapshot locale');
-  assert.match(settingsModalSrc, /await setLocale\(prevLocale, \{ persist: false \}\)/, 'handleSelectLanguage must roll back locale on failure');
-  assert.match(settingsModalSrc, /feedback\.updateCheckFailed/, 'handleCheckUpdate must surface warning on manual check failure');
-
-  const appSrc = readFileSync(join(SRC_DIR, 'App.tsx'), 'utf8');
-  assert.match(appSrc, /useActionFeedback\(\)/, 'App.tsx must use ActionFeedbackContext');
-  assert.match(appSrc, /const prevWallpaperUrl = customWallpaperUrl;/, 'handleRemoveCustomWallpaper must snapshot wallpaper');
-  assert.match(appSrc, /feedback\.agentControlFailed/, 'App.tsx agent control handlers must warn on failure');
-  assert.match(appSrc, /feedback\.wallpaperUploadFailed/, 'handleWallpaperFile must warn on failure');
-  assert.match(appSrc, /feedback\.allowDomainFailed/, 'handleAllowBlockedDomain must warn on failure');
 });
 
 test('WlandStage bridges guest clipboard reads through copyTextToClipboard and skips sync during agent control', () => {

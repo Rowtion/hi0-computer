@@ -197,22 +197,6 @@ test('MacScrollArea applies tabIndex={0} and optional region aria-label to Overl
   assert.match(scrollSrc, /viewport\.setAttribute\('aria-label',\s*ariaLabel\)/);
 });
 
-test('Fullscreen exit zone reveals pill on :focus-within and App wires dock toggle and keyboard context menus', () => {
-  const cssSrc = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
-  assert.match(cssSrc, /\.hi0-fs-exit-zone:focus-within\s*\{[^}]*height:\s*54px;/s);
-  assert.match(
-    cssSrc,
-    /\.hi0-fs-exit-zone:focus-within\s+\.hi0-fs-exit-pill\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;/s,
-  );
-
-  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  assert.match(appSrc, /onFocus=\{\(\)\s*=>\s*setFsBarPeek\(true\)\}/);
-  assert.match(appSrc, /desktop\.fullscreen\.showDock/);
-  assert.match(appSrc, /ev\.key\s*===\s*'F10'.*ev\.key\s*===\s*'ContextMenu'/);
-  assert.match(appSrc, /hi0-desktop-menu-btn/);
-  assert.match(appSrc, /hi0-dock__item-menu/);
-});
-
 test('IntelligentUiRenderer renders keyboard-focusable semantic links for table rows with __sourceUrl', async () => {
   const { setLocale } = await import('../src/i18n');
   const { IntelligentUiRenderer } = await import('../src/managed-agent/IntelligentUiRenderer');
@@ -253,49 +237,6 @@ test('IntelligentUiRenderer renders keyboard-focusable semantic links for table 
   );
   assert.match(rendererSrc, /onFocus=\{\(\) => handlers\.onHoverUrl\?\.\(rowSourceUrl\)\}/);
   assert.match(rendererSrc, /onBlur=\{\(\) => handlers\.onHoverUrl\?\.\(null\)\}/);
-});
-
-test('SpiritOrbDock exposes keyboard-accessible edge-anchor picker and resolves all 6 magnetic anchors', async () => {
-  const { setLocale } = await import('../src/i18n');
-  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
-  const {
-    SPIRIT_ORB_MAGNETIC_ANCHORS,
-    resolveRailForMagneticAnchor,
-  } = await import('../src/managed-agent/spirit-orb-geometry');
-
-  await setLocale('en', { persist: false, syncStorage: false });
-
-  const vp = { width: 1440, height: 900 };
-  for (const anchor of SPIRIT_ORB_MAGNETIC_ANCHORS) {
-    const resolved = resolveRailForMagneticAnchor(anchor, vp, { topIslandVisible: false });
-    assert.equal(resolved.anchor, anchor);
-    assert.ok(resolved.rail.ratio >= 0 && resolved.rail.ratio <= 1);
-  }
-
-  const orbHtml = renderToStaticMarkup(
-    React.createElement(SpiritOrbDock, {
-      visible: true,
-      configured: true,
-      session: null,
-      streaming: null,
-      lastError: null,
-      onSendPrompt: () => undefined,
-      onCancel: () => undefined,
-      onAnswerQuestion: () => undefined,
-      onCreateNewSession: () => undefined,
-      onOpenFullActivitySession: () => undefined,
-      onOpenAgentSettings: () => undefined,
-      onOpenSystemSettings: () => undefined,
-    }),
-  );
-
-  assert.doesNotMatch(
-    orbHtml,
-    /hi0-spirit-orb-position-trigger|hi0-spirit-orb-anchor-menu/,
-    'Redundant 6-slot Spirit Orb position button and popup must be removed',
-  );
-  assert.doesNotMatch(orbHtml, /data-satellite="settings"/);
-  assert.match(orbHtml, /data-satellite="keyboard"/);
 });
 
 test('resolveNextMagneticAnchorForArrowKey cycles across the 2x3 anchor grid and ignores non-arrow keys', async () => {
@@ -409,63 +350,6 @@ test('persisted Spirit Orb rail syncs across storage writes, degrades safely whe
       writable: true,
     });
   }
-});
-
-test('VoiceAndOrbSettingsSection renders accessible 6-anchor RadioGroup and SpiritOrbDock wires keyboard arrow cycling with polite announcements', async () => {
-  const { setLocale } = await import('../src/i18n');
-  const { VoiceAndOrbSettingsSection } = await import(
-    '../src/settings/VoiceAndOrbSettingsSection'
-  );
-  const { SPIRIT_ORB_MAGNETIC_ANCHORS } = await import(
-    '../src/managed-agent/spirit-orb-geometry'
-  );
-
-  await setLocale('en', { persist: false, syncStorage: false });
-
-  const settingsHtml = renderToStaticMarkup(React.createElement(VoiceAndOrbSettingsSection));
-  assert.match(settingsHtml, /data-section="spirit-orb-position"/);
-  assert.match(settingsHtml, /role="radiogroup"[^>]*aria-label="Move Spirit Orb position"/);
-  for (const anchor of SPIRIT_ORB_MAGNETIC_ANCHORS) {
-    assert.match(
-      settingsHtml,
-      new RegExp(`role="radio"[^>]*data-orb-anchor="${anchor}"`),
-      `Missing radio item for anchor ${anchor}`,
-    );
-  }
-  assert.match(settingsHtml, /Top Left/);
-  assert.match(settingsHtml, /Top Center/);
-  assert.match(settingsHtml, /Top Right/);
-  assert.match(settingsHtml, /Bottom Left/);
-  assert.match(settingsHtml, /Bottom Center/);
-  assert.match(settingsHtml, /Bottom Right/);
-  assert.match(
-    settingsHtml,
-    /aria-checked="true"[^>]*data-orb-anchor="bottom-center"|data-orb-anchor="bottom-center"[^>]*aria-checked="true"/,
-  );
-
-  const settingsSrc = readFileSync(
-    resolve(consoleRoot, 'src/settings/VoiceAndOrbSettingsSection.tsx'),
-    'utf8',
-  );
-  assert.match(settingsSrc, /usePersistedOrbRail\(\)/);
-  assert.match(settingsSrc, /writePersistedRail\(target\.rail,\s*nextAnchor\)/);
-  assert.match(settingsSrc, /managed\.orb\.positionMovedAnnouncement/);
-  assert.match(settingsSrc, /politeness:\s*'polite'/);
-
-  const orbSrc = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
-    'utf8',
-  );
-  assert.match(orbSrc, /const rail = usePersistedOrbRail\(\);/);
-  assert.match(orbSrc, /onKeyDown=\{handleOrbKeyDown\}/);
-  assert.match(
-    orbSrc,
-    /if \(isAbyssOrRevealing \|\| isOnboardingHero \|\| isBootstrapActive \|\| stage !== 'orb'\) return;/,
-  );
-  assert.match(orbSrc, /resolveNextMagneticAnchorForArrowKey\(currentAnchor,\s*ev\.key\)/);
-  assert.match(orbSrc, /topIslandVisible:\s*topBannerVisible/);
-  assert.match(orbSrc, /writePersistedRail\(nextTarget\.rail,\s*nextTarget\.anchor\)/);
-  assert.match(orbSrc, /managed\.orb\.positionMovedAnnouncement/);
 });
 
 test('window-actions computePresetWindowRect respects 320x220 minimums and buildWindowActionMenuItems includes resize presets', async () => {

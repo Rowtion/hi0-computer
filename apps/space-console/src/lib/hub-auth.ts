@@ -10,7 +10,7 @@
  *   so cross-site iframe cookie blocking never breaks the sidebar.
  */
 
-export function extractViewerTokenFromSearch(search: string): string | null {
+function extractViewerTokenFromSearch(search: string): string | null {
   if (!search) return null;
   try {
     const params = new URLSearchParams(search);
@@ -24,7 +24,7 @@ export function extractViewerTokenFromSearch(search: string): string | null {
   }
 }
 
-export function appendViewerToken(url: string, token: string | null): string {
+function appendViewerToken(url: string, token: string | null): string {
   if (!token || !url) return url;
   if (/[?&]viewerToken=/.test(url)) return url;
   const hashIdx = url.indexOf('#');
@@ -34,7 +34,7 @@ export function appendViewerToken(url: string, token: string | null): string {
   return `${base}${sep}viewerToken=${encodeURIComponent(token)}${hash}`;
 }
 
-export function isSameOriginApiRequest(
+function isSameOriginApiRequest(
   input: RequestInfo | URL,
   origin: string,
 ): boolean {

@@ -8,7 +8,7 @@ import type { GuestAppInfo } from '../app-catalog';
 import { DEFAULT_GUEST_APPS } from '../app-catalog';
 import { hubFetch } from '../lib/hub-auth';
 import { hubMutate } from '../lib/hub-mutation';
-import type { RuntimeGpuInfo, RuntimeResourcesInfo } from '../settings/SettingsModal';
+import type { RuntimeGpuInfo, RuntimeResourcesInfo } from '../settings/space-types';
 import type { StageBootstrapIssue } from '../WlandStage';
 
 export type NetworkEgressMode = 'all' | 'allowlist' | 'none';
@@ -236,7 +236,7 @@ function emit(): void {
   }
 }
 
-export function shallowEqualApps(a: readonly GuestAppInfo[], b: readonly GuestAppInfo[]): boolean {
+function shallowEqualApps(a: readonly GuestAppInfo[], b: readonly GuestAppInfo[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
@@ -346,24 +346,6 @@ function normalizeEgressMode(raw: unknown, fallback: NetworkEgressMode): Network
 export function setHubEgressMode(mode: NetworkEgressMode): void {
   if (snapshot.egressMode === mode) return;
   snapshot = { ...snapshot, egressMode: mode };
-  emit();
-}
-
-export function setHubWorkspaceDir(workspaceDir: string): void {
-  if (snapshot.workspaceDir === workspaceDir) return;
-  snapshot = { ...snapshot, workspaceDir };
-  emit();
-}
-
-export function setHubBootstrapIssue(issue: StageBootstrapIssue | null): void {
-  if (shallowEqualBootstrapIssue(snapshot.bootstrapIssue, issue)) return;
-  snapshot = { ...snapshot, bootstrapIssue: issue };
-  emit();
-}
-
-export function setHubApps(nextApps: GuestAppInfo[]): void {
-  if (shallowEqualApps(snapshot.apps, nextApps)) return;
-  snapshot = { ...snapshot, apps: nextApps };
   emit();
 }
 

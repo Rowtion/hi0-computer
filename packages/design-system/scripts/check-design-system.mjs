@@ -683,6 +683,7 @@ export const ORPHANED_SELECTOR_DYNAMIC_PREFIXES = [
 const ORPHANED_SELECTOR_UTILITY_CLASSES = new Set([
   'hi0-focus-ring',
   'hi0-focus-ring-within',
+  'hi0-icon-hit-24',
   'hi0-icon-hit-24--pseudo',
 ]);
 
@@ -718,14 +719,6 @@ const ORPHANED_SELECTOR_LEGACY_ALLOWLIST = {
   'apps/space-console/src/managed-agent/hi0-im-panel.css': new Set([
     'hi0-im__attachments-grid',
     'hi0-im__img-badge',
-  ]),
-  'apps/space-console/src/managed-agent/hi0-shell-rail.css': new Set([
-    'hi0-m3-rail__subdivider',
-    'hi0-m3-rail__slot',
-    'hi0-m3-rail__marker',
-    'hi0-m3-rail__marker-dot',
-    'hi0-m3-rail__status-dot',
-    'hi0-m3-rail__close',
   ]),
   'apps/space-console/src/managed-agent/intelligent-ui.css': new Set([
     'hi0-iui__icon',

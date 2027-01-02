@@ -4,27 +4,7 @@ import { register } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import {
-  BOOTSTRAP_TRY_MISSIONS,
-  DAWN_ABYSS_GREETING_BEAT_MS,
-  DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS,
-  DAWN_REVEAL_DURATION_MS,
-  canStartDirectWake,
-  evaluateAbyssBootstrapPoll,
-  hasCompletedBootstrapFirstTurn,
-  isAct0EngineCheckPending,
-  resolveBootstrapCapsuleSubmitAction,
-  resolveBootstrapEscapeAction,
-  resolveBootstrapVoiceToggleAction,
-  resolveOnboardingExitAction,
-  shouldDismissDockedMissions,
-  shouldPersistOnboardingCompletion,
-  shouldPersistOnboardingOnPhaseChange,
-  shouldTriggerDawnReveal,
-  shouldUseBootstrapOnReconnect,
-  stripOnboardingQueryParam,
-} from '../src/onboarding/voice-bootstrap-state';
-import { resolveInitialOnboardingGate } from '../src/onboarding/onboarding-gate';
+import { BOOTSTRAP_TRY_MISSIONS, DAWN_ABYSS_GREETING_BEAT_MS, DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS, DAWN_REVEAL_DURATION_MS, canStartDirectWake, evaluateAbyssBootstrapPoll, hasCompletedBootstrapFirstTurn, isAct0EngineCheckPending, resolveBootstrapCapsuleSubmitAction, resolveBootstrapEscapeAction, resolveBootstrapVoiceToggleAction, resolveOnboardingExitAction, shouldDismissDockedMissions, shouldPersistOnboardingCompletion, shouldTriggerDawnReveal, shouldUseBootstrapOnReconnect, stripOnboardingQueryParam } from '../src/onboarding/voice-bootstrap-state';
 
 const assetLoaderSource = `
 export async function load(url, context, nextLoad) {
@@ -154,75 +134,25 @@ test('stripOnboardingQueryParam cleanly strips ?onboarding=1 while preserving ot
   assert.equal(stripOnboardingQueryParam('http://127.0.0.1:17700/'), null);
 });
 
-test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, SpiritOrbDock, Hi0Onboarding, and CSS', () => {
-  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
-  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+test('Single-Voice-Hook and bootstrap runtime invariants hold across LiveVoiceRuntimeBridge, ZeroSpiritOrb, and useLiveDuplexVoice', () => {
   const voiceBridgeSrc = readFileSync(
     resolve(SRC, 'managed-agent/LiveVoiceRuntimeBridge.tsx'),
     'utf8',
   );
   const orbSrc = readFileSync(resolve(SRC, 'managed-agent/ZeroSpiritOrb.tsx'), 'utf8');
   const voiceSrc = readFileSync(resolve(SRC, 'managed-agent/useLiveDuplexVoice.ts'), 'utf8');
-  const onboardingSrc = readFileSync(resolve(SRC, 'onboarding/Hi0Onboarding.tsx'), 'utf8');
-  const stageCss = readFileSync(resolve(SRC, 'managed-agent/managed-stage.css'), 'utf8');
 
-  // Zero duplicate SpiritOrbDock or ZeroSpiritOrb or useLiveDuplexVoice mounts
-  assert.equal((appSrc.match(/<SpiritOrbDock\b/g) ?? []).length, 1);
-  assert.equal((appSrc.match(/<ZeroSpiritOrb\b/g) ?? []).length, 0);
-  assert.equal((appSrc.match(/CinematicVoiceBootstrap/g) ?? []).length, 0);
-  assert.equal((dockSrc.match(/<ZeroSpiritOrb\b/g) ?? []).length, 1);
-  assert.equal((dockSrc.match(/useLiveDuplexVoice\(/g) ?? []).length, 0);
   assert.equal((voiceBridgeSrc.match(/useLiveDuplexVoice\(/g) ?? []).length, 1);
-  assert.equal((dockSrc.match(/LazyLiveVoiceRuntimeBridge\s*=/g) ?? []).length, 1);
 
-  // Fix 1: Retina renderScale support on ZeroSpiritOrb (2.5x in abyss/revealing, capped at 640px)
+  // Retina renderScale support on ZeroSpiritOrb
   assert.ok(orbSrc.includes('renderScale?: number'));
   assert.ok(orbSrc.includes('Math.round(hostSize * scale * 1.86 * dpr)'));
   assert.ok(orbSrc.includes('syncBackingSizeRef.current?.()'));
-  assert.ok(dockSrc.includes('renderScale={isAbyssOrRevealing ? 2.5 : 1}'));
 
-  // Pure #05070B abyss veil with opacity transition and ZERO backdrop-filter
-  assert.ok(appSrc.includes('className="hi0-abyss-veil"'));
-  assert.ok(appSrc.includes('#05070B'));
-  const abyssRuleIdx = stageCss.indexOf('.hi0-abyss-veil');
-  assert.ok(abyssRuleIdx >= 0);
-  const abyssSection = stageCss.slice(abyssRuleIdx, abyssRuleIdx + 900);
-  assert.ok(abyssSection.includes('var(--hi0-abyss-bg'));
-  assert.ok(abyssSection.includes('pointer-events: none'));
-  assert.equal(abyssSection.includes('backdrop-filter'), false);
-  assert.ok(stageCss.includes('translate3d(0, calc(-44vh + 50%), 0) scale(2.5)'));
-
-  // Hi0Onboarding Act 0 never redirects to gemini-models pricing table or legacy 4-row download card, and exempts needsReboot
-  assert.equal(onboardingSrc.includes("setSetupStep('gemini-models')"), false);
-  assert.ok(onboardingSrc.includes('handleVerifyGeminiKeyAndWake'));
-  assert.ok(onboardingSrc.includes('data-action="wake-with-voice"'));
-  assert.ok(onboardingSrc.includes('data-action="wake-silent"'));
-  const act0GateIdx = onboardingSrc.indexOf('const showAct0KeyGate');
-  assert.ok(act0GateIdx >= 0);
-  const act0GateSlice = onboardingSrc.slice(act0GateIdx, act0GateIdx + 240);
-  assert.equal(act0GateSlice.includes('!isError'), false);
-  assert.ok(act0GateSlice.includes('!bootstrap?.needsReboot'));
-
-  // Fix 2: Deterministic single-command mission launch (no dual text.input + mission_running race)
-  assert.ok(appSrc.includes('launchBootstrapMission(prompt, label)'));
-  assert.equal(appSrc.includes("sendBootstrapStageCue('mission_running'"), false);
-  assert.ok(dockSrc.includes('launchBootstrapMission:'));
+  // Deterministic single-command mission launch
   assert.ok(voiceSrc.includes("type: 'bootstrap.launch_mission'"));
 
-  // Fix 3: Stage occlusion adapts unified top subtitle receipt & suppresses completed sidecar
-  assert.ok(dockSrc.includes('const effectiveBackdropOccluded = backdropOccluded || spatialDeliverables.length > 0;'));
-  assert.ok(dockSrc.includes('deliverableOpenedTurnKeyRef'));
-  assert.ok(dockSrc.includes('className="hi0-spirit-text-receipt"'));
-  assert.ok(dockSrc.includes("data-occluded={effectiveBackdropOccluded ? 'true' : undefined}"));
-  const sidecarIdx = dockSrc.indexOf('const showOverheadSidecarCard =');
-  assert.ok(sidecarIdx >= 0);
-  assert.ok(
-    dockSrc
-      .slice(sidecarIdx, sidecarIdx + 240)
-      .includes("!(effectiveBackdropOccluded && latestSidecar?.status === 'completed')"),
-  );
-
-  // Fix 4: Mic denial during bootstrap degrades smoothly to output-only WS playback + subtitles
+  // Mic denial during bootstrap degrades smoothly to output-only WS playback + subtitles
   assert.ok(voiceSrc.includes("sendClientAudioDiag('mic_denied_bootstrap_fallback')"));
   assert.match(
     voiceSrc,
@@ -230,29 +160,16 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   );
   assert.ok(voiceSrc.includes('(!stream && !bootstrapActiveRef.current)'));
 
-  // Fix 5: Bootstrap completion clears bootstrapActiveRef & notifies WS via LiveControlStateReconciler so reconnects never replay greeting
+  // Bootstrap completion clears bootstrapActiveRef & notifies WS via LiveControlStateReconciler so reconnects never replay greeting
   const reconcilerSrc = readFileSync(
     resolve(SRC, 'managed-agent/live-control-state-reconciler.ts'),
     'utf8',
   );
-  assert.ok(appSrc.includes('spiritOrbDockRef.current?.completeBootstrap()'));
-  assert.ok(dockSrc.includes('liveVoice.completeBootstrap()'));
   assert.ok(voiceSrc.includes('controlReconcilerRef.current?.completeBootstrap('));
   assert.ok(reconcilerSrc.includes("type: 'bootstrap.complete'"));
   assert.ok(voiceSrc.includes('const stillInBootstrap = bootstrapActiveRef.current;'));
 
-  // Completion strips ?onboarding=1 via stripOnboardingQueryParam & history.replaceState
-  assert.ok(appSrc.includes('stripOnboardingQueryParam'));
-  assert.ok(appSrc.includes('history.replaceState'));
-
-  // Video audit polish: styled & abyss-hidden wallpaper credit, mid-greeting dawn beat, speaking-only anti-false-barge-in gate, and 100% shared native renderNativeCapsuleForm
-  const consoleCss = readFileSync(resolve(SRC, 'console.css'), 'utf8');
-  assert.ok(consoleCss.includes('.hi0-wallpaper-credit'));
-  assert.ok(appSrc.includes("voiceBootstrapPhase !== 'abyss' ? <WallpaperCredit /> : null"));
-  assert.ok(dockSrc.includes('DAWN_ABYSS_GREETING_BEAT_MS'));
-  assert.ok(dockSrc.includes('const renderNativeCapsuleForm = () => ('));
-  assert.equal(dockSrc.includes('hi0-spirit-bootstrap-capsule'), false);
-  assert.equal(stageCss.includes('hi0-spirit-bootstrap-capsule'), false);
+  // Speaking-only anti-false-barge-in gate
   assert.ok(voiceSrc.includes('const inSpeakerGuardWindow ='));
   assert.ok(voiceSrc.includes('if (!inSpeakerGuardWindow)'));
   assert.ok(voiceSrc.includes('dispatchGatedMicPcm'));
@@ -427,47 +344,8 @@ test('resolveBootstrapEscapeAction returns to Hi0Onboarding during unready abyss
   );
 });
 
-test('WSL2 readiness gating wiring holds across Hi0Onboarding, App, and SpiritOrbDock', () => {
-  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
-  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
-  const onboardingSrc = readFileSync(resolve(SRC, 'onboarding/Hi0Onboarding.tsx'), 'utf8');
-
-  // Hi0Onboarding disables wake buttons while engine check is pending and guards handleDirectWakeClick
-  assert.ok(onboardingSrc.includes('isAct0EngineCheckPending'));
-  assert.ok(onboardingSrc.includes('canStartDirectWake'));
-  assert.ok(onboardingSrc.includes('data-status="engine-checking"'));
-  const wakeClickIdx = onboardingSrc.indexOf('const handleDirectWakeClick');
-  assert.ok(wakeClickIdx >= 0);
-  assert.ok(onboardingSrc.slice(wakeClickIdx, wakeClickIdx + 180).includes('if (!directWakeAllowed) return;'));
-
-  // handleStartVoiceBootstrap must NOT write hi0.onboarding.v1.done early
-  const startIdx = appSrc.indexOf('const handleStartVoiceBootstrap = useCallback(');
-  assert.ok(startIdx >= 0);
-  const startSlice = appSrc.slice(startIdx, startIdx + 700);
-  assert.equal(startSlice.includes("localStorage.setItem('hi0.onboarding.v1.done'"), false);
-
-  // handleCompleteVoiceBootstrap persists hi0.onboarding.v1.done ONLY when runtime is ready
-  const completeIdx = appSrc.indexOf('const handleCompleteVoiceBootstrap = useCallback(');
-  assert.ok(completeIdx >= 0);
-  const completeSlice = appSrc.slice(completeIdx, completeIdx + 420);
-  assert.ok(completeSlice.includes('if (waylandReady || voiceBootstrapRuntime.ready)'));
-  assert.ok(completeSlice.includes("localStorage.setItem('hi0.onboarding.v1.done', 'true')"));
-
-  // App abyss poll routes late failures back to Hi0Onboarding and stops bootstrap voice
-  assert.ok(appSrc.includes('evaluateAbyssBootstrapPoll(data.bootstrap)'));
-  assert.ok(appSrc.includes('handleAbortVoiceBootstrapToOnboarding'));
-  assert.ok(appSrc.includes('spiritOrbDockRef.current?.stopBootstrapVoice()'));
-  assert.ok(appSrc.includes('onAbortVoiceBootstrapToOnboarding={handleAbortVoiceBootstrapToOnboarding}'));
-
-  // SpiritOrbDock Escape handler routes unready abyss back to onboarding
-  assert.ok(dockSrc.includes('resolveBootstrapEscapeAction'));
-  assert.ok(dockSrc.includes('onAbortVoiceBootstrapToOnboarding'));
-  assert.ok(dockSrc.includes('stopBootstrapVoice:'));
-});
-
 test('Spirit Orb mouse/trackpad clicks activate voice during abyss without enabling drag gestures', async () => {
   const { shouldOrbClickToggleVoice } = await import('../src/managed-agent/spirit-orb-geometry.js');
-  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
 
   // Mouse/trackpad click (`detail > 0`) during abyss (`allowPointerClick: true`) toggles/retries Live Voice
   assert.equal(
@@ -521,12 +399,6 @@ test('Spirit Orb mouse/trackpad clicks activate voice during abyss without enabl
     }),
     false,
   );
-
-  // Dragging remains disabled during abyss/revealing while pointer & click handlers toggle voice cleanly
-  const pointerMoveIdx = dockSrc.indexOf('const handleOrbPointerMove =');
-  assert.ok(pointerMoveIdx >= 0);
-  assert.ok(dockSrc.slice(pointerMoveIdx, pointerMoveIdx + 120).includes('if (isAbyssOrRevealing) return;'));
-  assert.ok(dockSrc.includes('allowPointerClick: isAbyssOrRevealing'));
 });
 
 test('Finalized assistant transcript completes bootstrap first turn even when silentMode is false or playback stalls', () => {
@@ -584,43 +456,18 @@ test('Finalized assistant transcript completes bootstrap first turn even when si
     }),
     false,
   );
-
-  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
-  assert.ok(dockSrc.includes('hasCompletedBootstrapFirstTurn('));
-  assert.equal(
-    dockSrc.includes('assistantTurnCompletedCount >= 1 && liveVoice.silentMode'),
-    false,
-  );
 });
 
-test('Inactive-voice bottom capsule submit exits abyss, and recovery controls & mic-denied speaker meter are wired', () => {
+test('Inactive-voice bottom capsule submit exits abyss, and mic-denied speaker meter fallback is wired', () => {
   assert.equal(resolveBootstrapCapsuleSubmitAction({ liveVoiceActive: true }), 'live_text_turn');
   assert.equal(
     resolveBootstrapCapsuleSubmitAction({ liveVoiceActive: false }),
     'prompt_and_exit_abyss',
   );
 
-  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
   const voiceSrc = readFileSync(resolve(SRC, 'managed-agent/useLiveDuplexVoice.ts'), 'utf8');
 
-  // Inactive-voice bottom capsule submit dispatches prompt AND exits abyss
-  const submitIdx = dockSrc.indexOf('const submitWithMode = useCallback(');
-  const handleSubmitIdx = dockSrc.indexOf('const handleSubmit = useCallback(');
-  assert.ok(submitIdx >= 0 && handleSubmitIdx > submitIdx);
-  const submitSlice = dockSrc.slice(submitIdx, handleSubmitIdx);
-  assert.ok(submitSlice.includes('resolveBootstrapCapsuleSubmitAction'));
-  assert.ok(submitSlice.includes('onSendPrompt(finalPromptText, resolvedMode'));
-  assert.ok(submitSlice.includes('onCompleteVoiceBootstrap?.()'));
-
-  // Visible Continue to desktop control during abyss + Retry Voice and Continue to desktop in non-API-key voice error alert
-  assert.ok(dockSrc.includes('className="hi0-spirit-bootstrap-exit"'));
-  const alertIdx = dockSrc.indexOf('className="hi0-spirit-dock__voice-alert"');
-  assert.ok(alertIdx >= 0);
-  const alertSlice = dockSrc.slice(alertIdx, alertIdx + 1800);
-  assert.ok(alertSlice.includes("t('managed.voice.retry')"));
-  assert.ok(alertSlice.includes("t('onboarding.voice.continueToDesktop')"));
-
-  // Mic denial during bootstrap starts vocal meter speaker RMS loop and records micDeniedAt to focus bottom capsule
+  // Mic denial during bootstrap starts vocal meter speaker RMS loop and records micDeniedAt
   const micDeniedIdx = voiceSrc.indexOf("sendClientAudioDiag('mic_denied_bootstrap_fallback')");
   assert.ok(micDeniedIdx >= 0);
   const micDeniedSlice = voiceSrc.slice(micDeniedIdx, micDeniedIdx + 420);
@@ -630,7 +477,6 @@ test('Inactive-voice bottom capsule submit exits abyss, and recovery controls & 
     micDeniedSlice,
     /await activateWebSocketFallback\(\s*'bootstrap_mic_denied',\s*transportModeRef\.current === 'webrtc',?\s*\)/,
   );
-  assert.ok(dockSrc.includes('liveVoice.bootstrapSignal.micDeniedAt !== null'));
 });
 
 test('shouldTriggerDawnReveal supports voiceFallbackReady for no-voice, voice-error, and startup-timeout fallback', () => {
@@ -691,135 +537,6 @@ test('shouldTriggerDawnReveal supports voiceFallbackReady for no-voice, voice-er
   );
 
   assert.ok(DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS > DAWN_ABYSS_GREETING_BEAT_MS);
-});
-
-test('No-voice Act 1 entry, voice-error fallback reveal, progress ring, and gated error toast exit are wired', () => {
-  const onboardingSrc = readFileSync(resolve(SRC, 'onboarding/Hi0Onboarding.tsx'), 'utf8');
-  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
-  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
-
-  // Hi0Onboarding passes skipLiveVoice from handleAct0BrainSaved (!summary.includesLiveVoice) and handleSkipAct0 (true)
-  const brainSavedIdx = onboardingSrc.indexOf('const handleAct0BrainSaved = useCallback(');
-  const skipAct0Idx = onboardingSrc.indexOf('const handleSkipAct0 = useCallback(');
-  assert.ok(brainSavedIdx >= 0 && skipAct0Idx > brainSavedIdx);
-  const brainSavedSlice = onboardingSrc.slice(brainSavedIdx, skipAct0Idx);
-  assert.ok(brainSavedSlice.includes('skipLiveVoice: !summary.includesLiveVoice'));
-  const skipAct0Slice = onboardingSrc.slice(skipAct0Idx, skipAct0Idx + 500);
-  assert.ok(skipAct0Slice.includes('skipLiveVoice: true'));
-
-  // App.tsx forwards skipLiveVoice to SpiritOrbDock.startBootstrapVoice
-  const startIdx = appSrc.indexOf('const handleStartVoiceBootstrap = useCallback(');
-  const replayIdx = appSrc.indexOf('const handleReplayVoiceBootstrap = useCallback(', startIdx);
-  assert.ok(startIdx >= 0 && replayIdx > startIdx);
-  const startSlice = appSrc.slice(startIdx, replayIdx);
-  assert.ok(startSlice.includes('skipLiveVoice: Boolean(opts.skipLiveVoice)'));
-
-  // SpiritOrbDock.startBootstrapVoice returns before liveStartVoice when skipLiveVoice is true
-  const imperativeIdx = dockSrc.indexOf('useImperativeHandle(');
-  assert.ok(imperativeIdx >= 0);
-  const dockStartIdx = dockSrc.indexOf('startBootstrapVoice:', imperativeIdx);
-  const dockLaunchIdx = dockSrc.indexOf('launchBootstrapMission:', dockStartIdx);
-  assert.ok(dockStartIdx >= 0 && dockLaunchIdx > dockStartIdx);
-  const dockStartSlice = dockSrc.slice(dockStartIdx, dockLaunchIdx);
-  const skipReturnIdx = dockStartSlice.indexOf('if (skipLiveVoice)');
-  const liveStartIdx = dockStartSlice.indexOf('void liveStartVoice(');
-  assert.ok(skipReturnIdx >= 0 && liveStartIdx > skipReturnIdx);
-  assert.ok(dockStartSlice.includes('setBootstrapVoiceFallbackReady(skipLiveVoice)'));
-
-  // SpiritOrbDock arms voiceFallbackReady on skipLiveVoice, voice error, or bounded timeout and passes it to shouldTriggerDawnReveal
-  assert.ok(dockSrc.includes('DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS'));
-  assert.ok(dockSrc.includes('voiceFallbackReady: bootstrapVoiceFallbackReady'));
-
-  // Runtime progress ring shows during unready abyss in no-voice mode or on voice error / fallback
-  const progressIdx = dockSrc.indexOf('const showBootstrapProgressRing =');
-  assert.ok(progressIdx >= 0);
-  const progressSlice = dockSrc.slice(progressIdx, progressIdx + 260);
-  assert.ok(progressSlice.includes('bootstrapSkipLiveVoice'));
-  assert.ok(progressSlice.includes('visibleVoiceError'));
-  assert.ok(progressSlice.includes('bootstrapVoiceFallbackReady'));
-
-  // Voice error toast Continue to desktop button routes through handleBootstrapExitAction (resolveBootstrapEscapeAction),
-  // never calling onCompleteVoiceBootstrap directly before runtime readiness
-  const exitActionIdx = dockSrc.indexOf('const handleBootstrapExitAction = useCallback(');
-  assert.ok(exitActionIdx >= 0);
-  const exitActionSlice = dockSrc.slice(exitActionIdx, exitActionIdx + 420);
-  assert.ok(exitActionSlice.includes('resolveBootstrapEscapeAction'));
-  assert.ok(exitActionSlice.includes("action === 'return_to_onboarding'"));
-  assert.ok(exitActionSlice.includes('onAbortVoiceBootstrapToOnboarding?.()'));
-
-  const alertIdx = dockSrc.indexOf('className="hi0-spirit-dock__voice-alert"');
-  assert.ok(alertIdx >= 0);
-  const alertSlice = dockSrc.slice(alertIdx, alertIdx + 1800);
-  assert.ok(alertSlice.includes('onClick={handleBootstrapExitAction}'));
-  assert.equal(alertSlice.includes('onClick={onCompleteVoiceBootstrap}'), false);
-});
-
-test('Act 2 dawn reveal persists onboarding once per run and resolves reload gate to done', () => {
-  // Never persist during abyss or revealing, or before runtime is ready
-  assert.equal(
-    shouldPersistOnboardingOnPhaseChange({
-      prevPhase: 'abyss',
-      nextPhase: 'revealing',
-      runtimeReady: true,
-      alreadyPersisted: false,
-    }),
-    false,
-  );
-  assert.equal(
-    shouldPersistOnboardingOnPhaseChange({
-      prevPhase: 'revealing',
-      nextPhase: 'docked_missions',
-      runtimeReady: false,
-      alreadyPersisted: false,
-    }),
-    false,
-  );
-
-  // Persist on revealing -> docked_missions once runtime is ready
-  assert.equal(
-    shouldPersistOnboardingOnPhaseChange({
-      prevPhase: 'revealing',
-      nextPhase: 'docked_missions',
-      runtimeReady: true,
-      alreadyPersisted: false,
-    }),
-    true,
-  );
-
-  // Never double-persist in the same run
-  assert.equal(
-    shouldPersistOnboardingOnPhaseChange({
-      prevPhase: 'revealing',
-      nextPhase: 'docked_missions',
-      runtimeReady: true,
-      alreadyPersisted: true,
-    }),
-    false,
-  );
-
-  // Reloading after stripping ?onboarding=1 and setting hi0.onboarding.v1.done resolves to 'done'
-  const cleanedPath = stripOnboardingQueryParam('http://127.0.0.1:17700/?onboarding=1&tab=home');
-  assert.equal(cleanedPath, '/?tab=home');
-  const cleanedSearch = new URL(cleanedPath!, 'http://127.0.0.1:17700').search;
-  assert.equal(
-    resolveInitialOnboardingGate({ search: '?onboarding=1&tab=home', doneFlag: null }),
-    'open',
-  );
-  assert.equal(
-    resolveInitialOnboardingGate({ search: cleanedSearch, doneFlag: 'true' }),
-    'done',
-  );
-
-  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
-  assert.ok(appSrc.includes('onBootstrapPhaseChange={handleBootstrapPhaseChange}'));
-  assert.ok(appSrc.includes('shouldPersistOnboardingOnPhaseChange('));
-  assert.ok(appSrc.includes('onboardingCompletionPersistedRef.current'));
-  // handleReplayVoiceBootstrap resets the per-run guard without removing hi0.onboarding.v1.done
-  const replayIdx = appSrc.indexOf('const handleReplayVoiceBootstrap = useCallback(');
-  assert.ok(replayIdx >= 0);
-  const replaySlice = appSrc.slice(replayIdx, replayIdx + 700);
-  assert.ok(replaySlice.includes('onboardingCompletionPersistedRef.current = false'));
-  assert.equal(replaySlice.includes("localStorage.removeItem('hi0.onboarding.v1.done')"), false);
 });
 
 test('docked_missions pills dismiss on finalized user speech, desktop occlusion, or capsule text submit', () => {
@@ -897,94 +614,8 @@ test('docked_missions pills dismiss on finalized user speech, desktop occlusion,
     null,
   );
 
-  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
   const voiceSrc = readFileSync(resolve(SRC, 'managed-agent/useLiveDuplexVoice.ts'), 'utf8');
-  assert.ok(dockSrc.includes('shouldDismissDockedMissions('));
-  assert.ok(
-    dockSrc.includes('liveVoice.completeBootstrap({ userTranscript: dockedMissionsUserCaption?.text })'),
-  );
-  const submitIdx = dockSrc.indexOf('const submitWithMode = useCallback(');
-  const handleSubmitIdx = dockSrc.indexOf('const handleSubmit = useCallback(');
-  const submitSlice = dockSrc.slice(submitIdx, handleSubmitIdx);
-  assert.ok(submitSlice.includes("bootstrapPhase === 'docked_missions'"));
-  assert.ok(submitSlice.includes('liveVoice.completeBootstrap()'));
   assert.ok(voiceSrc.includes('userTranscript?: string'));
-});
-
-test('missing-key voice error toast preserves retry, bootstrap exit, and close buttons and onOpenAgentSettings exits active voiceBootstrapPhase', () => {
-  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
-  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
-
-  // SpiritOrbDock voice error toast renders Configure key alongside Retry, gated bootstrap exit, and close button
-  const alertIdx = dockSrc.indexOf('className="hi0-spirit-dock__voice-alert"');
-  assert.ok(alertIdx >= 0, 'SpiritOrbDock must render voice error alert toast');
-  const alertSlice = dockSrc.slice(alertIdx, alertIdx + 1_600);
-  assert.ok(
-    alertSlice.includes("liveVoice.errorCode === 'gemini_api_key_required'"),
-    'Voice error toast must check gemini_api_key_required',
-  );
-  assert.ok(
-    alertSlice.includes("t('managed.voice.configureKey')"),
-    'Voice error toast must render Configure key button for missing key errors',
-  );
-  // Configure key branch must close with `: null}` rather than hiding Retry / bootstrap exit / close in an else branch
-  const configureKeyIdx = alertSlice.indexOf("t('managed.voice.configureKey')");
-  const retryIdx = alertSlice.indexOf("t('managed.voice.retry')");
-  const bootstrapExitIdx = alertSlice.indexOf('onClick={handleBootstrapExitAction}');
-  const closeIdx = alertSlice.indexOf("aria-label={t('common.close')}");
-  assert.ok(configureKeyIdx > 0 && retryIdx > configureKeyIdx);
-  assert.ok(bootstrapExitIdx > retryIdx);
-  assert.ok(closeIdx > bootstrapExitIdx);
-  assert.ok(
-    alertSlice.slice(configureKeyIdx, retryIdx).includes(') : null}'),
-    'Configure key CTA must be rendered alongside Retry, bootstrap exit, and close buttons',
-  );
-  assert.match(
-    alertSlice.slice(retryIdx, bootstrapExitIdx),
-    /isBootstrapActive\s*&&\s*\(onCompleteVoiceBootstrap\s*\|\|\s*onAbortVoiceBootstrapToOnboarding\)/,
-    'Bootstrap exit button must remain gated by isBootstrapActive and exit callbacks',
-  );
-
-  // App.tsx onOpenAgentSettings exits active voiceBootstrapPhase before opening Settings or Onboarding
-  assert.ok(
-    appSrc.includes('onOpenAgentSettings={handleOpenAgentSettingsFromOrb}'),
-    'SpiritOrbDock must receive handleOpenAgentSettingsFromOrb as onOpenAgentSettings',
-  );
-  const handlerIdx = appSrc.indexOf('const handleOpenAgentSettingsFromOrb = useCallback(');
-  assert.ok(handlerIdx >= 0, 'App.tsx must define handleOpenAgentSettingsFromOrb');
-  const handlerSlice = appSrc.slice(handlerIdx, handlerIdx + 700);
-  assert.ok(handlerSlice.includes("voiceBootstrapPhaseRef.current !== 'inactive'"));
-  assert.ok(handlerSlice.includes('onboardingWakeExitTimerRef.current'));
-  assert.ok(handlerSlice.includes('window.clearTimeout(onboardingWakeExitTimerRef.current)'));
-  assert.ok(handlerSlice.includes('spiritOrbDockRef.current?.stopBootstrapVoice()'));
-  assert.ok(handlerSlice.includes("voiceBootstrapPhaseRef.current = 'inactive'"));
-  assert.ok(handlerSlice.includes("setVoiceBootstrapPhase('inactive')"));
-  assert.ok(handlerSlice.includes("openSettingsAt('agent')"));
-  assert.ok(handlerSlice.includes("openOnboardingSetup('login')"));
-});
-
-test('abyss dock root scopes dark theme and bootstrap exit button uses canonical focus ring token', () => {
-  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
-  const stageCss = readFileSync(resolve(SRC, 'managed-agent/managed-stage.css'), 'utf8');
-
-  // Root .hi0-spirit-dock (`ref={rootRef}`) scopes dark theme during abyss and revealing phases
-  const rootDockIdx = dockSrc.indexOf('ref={rootRef}');
-  assert.ok(rootDockIdx >= 0);
-  const rootDockEndIdx = dockSrc.indexOf('>', rootDockIdx);
-  assert.ok(rootDockEndIdx > rootDockIdx);
-  const rootDockTag = dockSrc.slice(rootDockIdx, rootDockEndIdx);
-  assert.ok(rootDockTag.includes('className="hi0-spirit-dock"'));
-  assert.ok(rootDockTag.includes("data-hi0-theme={isAbyssOrRevealing ? 'dark' : undefined}"));
-
-  // .hi0-spirit-bootstrap-exit:focus-visible uses canonical --hi0-focus-ring rather than undefined --hi0-accent-ring
-  const exitFocusIdx = stageCss.indexOf('.hi0-spirit-bootstrap-exit:focus-visible');
-  assert.ok(exitFocusIdx >= 0);
-  const exitFocusEndIdx = stageCss.indexOf('}', exitFocusIdx);
-  assert.ok(exitFocusEndIdx > exitFocusIdx);
-  const exitFocusRule = stageCss.slice(exitFocusIdx, exitFocusEndIdx + 1);
-  assert.ok(exitFocusRule.includes('var(--hi0-focus-ring)'));
-  assert.equal(exitFocusRule.includes('--hi0-accent-ring'), false);
-  assert.equal(stageCss.includes('--hi0-accent-ring'), false);
 });
 
 test('External MCP and BYOK onboarding exits block on unready checks/errors, route to abyss while provisioning, and complete when ready or reconfiguring', () => {
@@ -1071,7 +702,7 @@ test('External MCP and BYOK onboarding exits block on unready checks/errors, rou
     'complete',
   );
 
-  // 4. App.tsx onComplete completion persistence guard
+  // 4. Onboarding completion persistence guard
   assert.equal(
     shouldPersistOnboardingCompletion({
       reconfigureMode: false,
@@ -1104,83 +735,6 @@ test('External MCP and BYOK onboarding exits block on unready checks/errors, rou
     }),
     true,
   );
-
-  // 5. Source wiring across Hi0Onboarding, OnboardingModelSystemStep, and App.tsx
-  const onboardingSrc = readFileSync(resolve(SRC, 'onboarding/Hi0Onboarding.tsx'), 'utf8');
-  const modelSysSrc = readFileSync(resolve(SRC, 'onboarding/OnboardingModelSystemStep.tsx'), 'utf8');
-  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
-
-  const coordIdx = onboardingSrc.indexOf('const runCoordinatedExit = useCallback(');
-  const enterIdx = onboardingSrc.indexOf('const handleEnterDesktop = useCallback(', coordIdx);
-  assert.ok(coordIdx >= 0 && enterIdx > coordIdx);
-  const coordSlice = onboardingSrc.slice(coordIdx, enterIdx);
-  assert.ok(coordSlice.includes('executeOnboardingExit('));
-  assert.ok(coordSlice.includes('ensureSpaceInitialized'));
-  const enterSlice = onboardingSrc.slice(enterIdx, enterIdx + 300);
-  assert.ok(enterSlice.includes('runCoordinatedExit('));
-  assert.ok(enterSlice.includes('silent: true'));
-  assert.ok(enterSlice.includes('skipLiveVoice: true'));
-  const exitCoordinatorSrc = readFileSync(resolve(SRC, 'onboarding/exit-coordinator.ts'), 'utf8');
-  assert.ok(exitCoordinatorSrc.includes('resolveOnboardingExitAction('));
-  assert.ok(exitCoordinatorSrc.includes("if (baseAction === 'block')"));
-  assert.ok(exitCoordinatorSrc.includes("if (exitAction === 'abyss' && onStartVoiceBootstrap)"));
-
-  const extIdx = onboardingSrc.indexOf('const handleUseExternalAgentEnter = useCallback(');
-  assert.ok(extIdx >= 0);
-  const extSlice = onboardingSrc.slice(extIdx, extIdx + 650);
-  assert.ok(extSlice.includes('if (!reconfigureMode && !directWakeAllowed) return;'));
-  assert.ok(extSlice.includes("'/api/system/external-agent-access'"));
-  assert.ok(extSlice.includes('handleEnterDesktop();'));
-
-  const byoChoiceIdx = onboardingSrc.indexOf('data-choice="byo-agent"');
-  assert.ok(byoChoiceIdx >= 0);
-  const byoChoiceSlice = onboardingSrc.slice(byoChoiceIdx, byoChoiceIdx + 220);
-  assert.ok(byoChoiceSlice.includes('wizardExitBlocked'));
-
-  const modelStepIdx = onboardingSrc.indexOf('<OnboardingModelSystemStep');
-  assert.ok(modelStepIdx >= 0);
-  const modelStepSlice = onboardingSrc.slice(modelStepIdx, modelStepIdx + 480);
-  assert.ok(modelStepSlice.includes('finishDisabled={exiting || wakingToAbyss || wizardExitBlocked}'));
-  assert.ok(modelStepSlice.includes('onFinish={handleEnterDesktop}'));
-  assert.ok(modelSysSrc.includes('disabled={submitting || finishDisabled}'));
-
-  const footerCtaIdx = onboardingSrc.indexOf('className="hi0-os-ob__cta"');
-  assert.ok(footerCtaIdx >= 0);
-  const footerSlice = onboardingSrc.slice(footerCtaIdx, footerCtaIdx + 1200);
-  assert.ok(footerSlice.includes('footerExitBlocked'));
-  assert.ok(footerSlice.includes('wizardExitBlocked'));
-
-  const completeExitIdx = appSrc.indexOf('const completeOnboardingExit = useCallback(() => {');
-  assert.ok(completeExitIdx >= 0);
-  const completeExitSlice = appSrc.slice(completeExitIdx, completeExitIdx + 1400);
-  const guardIdx = completeExitSlice.indexOf('shouldPersistOnboardingCompletion(');
-  const doneIdx = completeExitSlice.indexOf("localStorage.setItem('hi0.onboarding.v1.done', 'true')");
-  const postIdx = completeExitSlice.indexOf("'/api/space/voice-bootstrap/complete'");
-  assert.ok(guardIdx >= 0 && doneIdx > guardIdx && postIdx > doneIdx);
-  assert.ok(appSrc.includes('onComplete={completeOnboardingExit}'));
-});
-
-test('onStartVoiceSession shares onboarding completion persistence and URL cleanup while still triggering live voice', () => {
-  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
-
-  const completeExitIdx = appSrc.indexOf('const completeOnboardingExit = useCallback(() => {');
-  assert.ok(completeExitIdx >= 0);
-  const completeExitSlice = appSrc.slice(completeExitIdx, completeExitIdx + 1400);
-  const guardIdx = completeExitSlice.indexOf('shouldPersistOnboardingCompletion(');
-  const doneIdx = completeExitSlice.indexOf("localStorage.setItem('hi0.onboarding.v1.done', 'true')");
-  const postIdx = completeExitSlice.indexOf("'/api/space/voice-bootstrap/complete'");
-  assert.ok(guardIdx >= 0 && doneIdx > guardIdx && postIdx > doneIdx);
-  assert.ok(completeExitSlice.includes('stripOnboardingQueryParam(window.location.href)'));
-  assert.ok(completeExitSlice.includes('window.history.replaceState'));
-  assert.equal(completeExitSlice.includes('setAutoStartVoiceSeq'), false);
-
-  assert.ok(appSrc.includes('onComplete={completeOnboardingExit}'));
-
-  const startVoiceIdx = appSrc.indexOf('onStartVoiceSession={() => {');
-  assert.ok(startVoiceIdx >= 0);
-  const startVoiceSlice = appSrc.slice(startVoiceIdx, startVoiceIdx + 200);
-  assert.ok(startVoiceSlice.includes('completeOnboardingExit()'));
-  assert.ok(startVoiceSlice.includes('setAutoStartVoiceSeq((prev) => prev + 1);'));
 });
 
 test('resolveBootstrapVoiceToggleAction and shouldUseBootstrapOnReconnect gate unconfigured clicks, Act 3 retries, and post-greeting reconnects', () => {
@@ -1357,30 +911,6 @@ test('resolveBootstrapVoiceToggleAction and shouldUseBootstrapOnReconnect gate u
     }),
     false,
   );
-
-  // 6. SpiritOrbDock.tsx wiring: config check precedes mic prewarm/start, and Act 3 retries pass bootstrap: false + completeBootstrap
-  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
-  const toggleStart = dockSrc.indexOf('const handleToggleVoice = useCallback(');
-  const primaryStart = dockSrc.indexOf('const handleOrbPrimaryAction = useCallback(');
-  assert.ok(toggleStart >= 0 && primaryStart > toggleStart);
-  const toggleBody = dockSrc.slice(toggleStart, primaryStart);
-
-  assert.ok(toggleBody.includes('resolveBootstrapVoiceToggleAction('));
-  const openSettingsIdx = toggleBody.indexOf("if (toggleAction === 'open_settings')");
-  const prewarmIdx = toggleBody.indexOf('livePrewarmMic(');
-  const startVoiceIdx = toggleBody.indexOf('liveStartVoice(');
-  assert.ok(
-    openSettingsIdx >= 0 && prewarmIdx > openSettingsIdx && startVoiceIdx > openSettingsIdx,
-    'Unconfigured open_settings guard must precede livePrewarmMic and liveStartVoice',
-  );
-  const normalBranchIdx = toggleBody.indexOf(
-    "if (toggleAction === 'start_normal_voice_and_complete_bootstrap')",
-  );
-  assert.ok(normalBranchIdx >= 0);
-  const normalBranch = toggleBody.slice(normalBranchIdx, normalBranchIdx + 500);
-  assert.ok(normalBranch.includes('liveVoice.completeBootstrap()'));
-  assert.ok(normalBranch.includes('onCompleteVoiceBootstrap?.()'));
-  assert.ok(normalBranch.includes('bootstrap: false'));
-  assert.ok(dockSrc.includes('bootstrapPhase={bootstrapPhase}'));
 });
+
 

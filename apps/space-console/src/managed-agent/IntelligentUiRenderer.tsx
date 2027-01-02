@@ -24,11 +24,7 @@ import {
   Select,
   Switch,
 } from '../ui';
-import {
-  IntelligentUiActionProvider,
-  useIntelligentUiActions,
-  type Hi0UiHostActionHandlers,
-} from './intelligent-ui-actions';
+import { useIntelligentUiActions, type Hi0UiHostActionHandlers } from './intelligent-ui-actions';
 import { registerHi0UiRenderers } from './hi0-ui-compiler-registry';
 import {
   collectDefaultHi0UiState,
@@ -72,12 +68,6 @@ import {
   patchDesktopCustomization,
   type DesktopWidgetSlot,
 } from './useDesktopCustomization';
-
-export {
-  IntelligentUiActionProvider,
-  useIntelligentUiActions,
-  type Hi0UiHostActionHandlers,
-};
 
 export interface IntelligentUiRendererProps {
   document: Hi0UiDocument;
@@ -2182,7 +2172,7 @@ export interface IntelligentUiDesktopWidgetProps {
   onAction?: Hi0UiHostActionHandlers;
 }
 
-export function IntelligentUiDesktopWidget({
+function IntelligentUiDesktopWidget({
   rawUi,
   widgetId,
   titleOverride,

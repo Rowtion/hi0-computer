@@ -593,7 +593,6 @@ test('native-fusion: polish bridge methods, immediate bounds flag, and native dr
     openSettingsWindow: () => {},
     hideOrbToStandby: () => {},
     showOrbContextMenu: () => {},
-    openClassicDesktop: () => {},
     focusOrbComposer: () => {
       focused = true;
     },

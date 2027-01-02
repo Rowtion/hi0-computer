@@ -213,11 +213,3 @@ test('ExternalMcpSettingsSection blocks placeholder clipboard copies and surface
   // Retry button invokes refreshMcpClients({ showLoading: true })
   assert.match(sectionSrc, /refreshMcpClients\(\{\s*showLoading:\s*true\s*\}\)/);
 });
-
-test('Hi0Onboarding remains gated on mcpClientsStore.loaded so discovery failures do not initialize empty defaults', () => {
-  const onboardingSrc = readFileSync(
-    resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'),
-    'utf8',
-  );
-  assert.match(onboardingSrc, /if \(!open \|\| !mcpClientsStore\.loaded\) return;/);
-});

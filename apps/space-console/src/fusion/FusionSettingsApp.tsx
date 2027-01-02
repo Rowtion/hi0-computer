@@ -13,7 +13,7 @@ import {
   Wallet,
   Wrench,
 } from 'lucide-react';
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type ComponentType, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { loadI18nNamespace, useI18n, useI18nNamespace, type LocaleId, type MessageKey } from '../i18n';
 import { hubMutate } from '../lib/hub-mutation';
 import { useDocumentTheme } from '../lib/use-document-theme';
@@ -93,15 +93,18 @@ const VALID_SECTIONS = new Set<FusionSettingsSectionId>([
 ]);
 const WAKE_WORD_STORAGE_KEY = 'hi0.fusion.wakeWordEnabled';
 
-function resolveInitialSection(): FusionSettingsSectionId {
-  if (typeof window === 'undefined') return 'general';
+function parseSectionParam(): FusionSettingsSectionId | null {
+  if (typeof window === 'undefined') return null;
   try {
     const raw = new URLSearchParams(window.location.search).get('section')?.trim().toLowerCase();
     if (raw === 'personal') return 'memory';
     if (raw && VALID_SECTIONS.has(raw as FusionSettingsSectionId)) return raw as FusionSettingsSectionId;
   } catch { /* ignore */ }
-  return 'general';
+  return null;
 }
+
+const hasExplicitSectionParam = (): boolean => parseSectionParam() !== null;
+const resolveInitialSection = (): FusionSettingsSectionId => parseSectionParam() ?? 'general';
 
 function readInitialWakeWordEnabled(): boolean {
   if (typeof window === 'undefined') return false;
@@ -138,6 +141,7 @@ export function FusionSettingsApp() {
   const hubStatus = useHubStatusAppSlice();
 
   const [section, setSection] = useState<FusionSettingsSectionId>(resolveInitialSection);
+  const didAutoFocusModelsRef = useRef(false);
   const [themePref, setThemePref] = useState<'light' | 'dark' | 'system'>(() => {
     try {
       const saved = window.localStorage.getItem('hi0.theme');
@@ -154,6 +158,14 @@ export function FusionSettingsApp() {
   useEffect(() => {
     void loadI18nNamespace('settings');
   }, []);
+
+  useEffect(() => {
+    if (didAutoFocusModelsRef.current || !hubStatus.loaded) return;
+    didAutoFocusModelsRef.current = true;
+    if (hubStatus.needsOnboardingReset && !hasExplicitSectionParam()) {
+      setSection('models');
+    }
+  }, [hubStatus.loaded, hubStatus.needsOnboardingReset]);
 
   useEffect(() => {
     document.title = `Hi0 ${t('fusion.settings.title')}`;

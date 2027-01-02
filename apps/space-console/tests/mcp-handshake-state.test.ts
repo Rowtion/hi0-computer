@@ -161,20 +161,6 @@ test('mcp-clients-store never persists bearer tokens to localStorage or sessionS
   assert.doesNotMatch(codeOnly, /\blocalStorage\b|\bsessionStorage\b/);
 });
 
-test('Hi0Onboarding renders non-blocking activation handoff step with openTipKey, connectHintKey, Open Client, and Continue to Desktop', () => {
-  const onboardingSrc = readFileSync(
-    resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'),
-    'utf8',
-  );
-  assert.match(onboardingSrc, /'byo-agent-handoff'/);
-  assert.match(onboardingSrc, /setSetupStep\('byo-agent-handoff'\)/);
-  assert.match(onboardingSrc, /t\(meta\.openTipKey,\s*\{\s*name:\s*meta\.name\s*\}\)/);
-  assert.match(onboardingSrc, /t\(meta\.connectHintKey,\s*\{\s*name:\s*meta\.name\s*\}\)/);
-  assert.match(onboardingSrc, /\/api\/mcp\/clients\/\$\{encodeURIComponent\(clientId\)\}\/open/);
-  assert.match(onboardingSrc, /onboarding\.os\.handoffContinueDesktop/);
-  assert.match(onboardingSrc, /useMcpClientsLease\(/);
-});
-
 test('ExternalAgentAccessRow displays 3-state live handshake status in Settings', () => {
   const extRowSrc = readFileSync(
     resolve(consoleRoot, 'src/settings/ExternalAgentAccessRow.tsx'),

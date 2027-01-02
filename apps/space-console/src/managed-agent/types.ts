@@ -1,45 +1,4 @@
-import {
-  MANAGED_PROVIDER_PRESETS,
-  enrichModelInfo,
-  inferModelCapabilities,
-  isCustomRelayProviderId,
-  normalizeRelayProtocol,
-  slugifyRelayProfileId,
-  type ManagedAgentStatusResponse,
-  type ManagedAuthKind,
-  type ManagedBuiltinProviderId,
-  type ManagedConfiguredProviderSummary,
-  type ManagedCustomRelayProfile,
-  type ManagedEffortMode,
-  type ManagedInputMode,
-  type ManagedMessage,
-  type ManagedModelInfo,
-  type ManagedProviderId,
-  type ManagedProviderModelsResponse,
-  type ManagedProviderPreset,
-  type ManagedProviderPublicConfig,
-  type ManagedProviderTestStage,
-  type ManagedQueuedTask,
-  type ManagedQueuedTaskStatus,
-  type ManagedQueueSnapshot,
-  type ManagedQuestionItem,
-  type ManagedQuestionRequest,
-  type ManagedRelayProtocol,
-  type ManagedScheduleMisfirePolicy,
-  type ManagedSessionBudget,
-  type ManagedSessionDetail,
-  type ManagedSessionEvent,
-  type ManagedSessionStatus,
-  type ManagedSessionSummary,
-  type ManagedTaskPriority,
-  type ManagedTaskSchedule,
-  type ManagedTaskScheduleStatus,
-  type ManagedTaskScheduleType,
-  type ManagedToolScreenshot,
-  type ManagedToolTrace,
-  type ManagedTurnHeartbeatPhase,
-  type ManagedTurnUsage,
-} from '@hi0/protocol';
+import { MANAGED_PROVIDER_PRESETS, enrichModelInfo, inferModelCapabilities, isCustomRelayProviderId, normalizeRelayProtocol, slugifyRelayProfileId, type ManagedAgentStatusResponse, type ManagedAuthKind, type ManagedBuiltinProviderId, type ManagedConfiguredProviderSummary, type ManagedCustomRelayProfile, type ManagedEffortMode, type ManagedInputMode, type ManagedMessage, type ManagedModelInfo, type ManagedProviderId, type ManagedProviderModelsResponse, type ManagedProviderPreset, type ManagedProviderPublicConfig, type ManagedProviderTestStage, type ManagedQueuedTask, type ManagedQueuedTaskStatus, type ManagedQueueSnapshot, type ManagedQuestionItem, type ManagedQuestionRequest, type ManagedRelayProtocol, type ManagedScheduleMisfirePolicy, type ManagedSessionBudget, type ManagedSessionDetail, type ManagedSessionEvent, type ManagedSessionStatus, type ManagedSessionSummary, type ManagedTaskPriority, type ManagedTaskSchedule, type ManagedTaskScheduleStatus, type ManagedTaskScheduleType, type ManagedToolTrace, type ManagedTurnHeartbeatPhase, type ManagedTurnUsage } from '@hi0/protocol';
 
 export {
   inferModelCapabilities,
@@ -48,39 +7,7 @@ export {
   slugifyRelayProfileId,
 };
 
-export type {
-  ManagedAgentStatusResponse,
-  ManagedAuthKind,
-  ManagedBuiltinProviderId,
-  ManagedCustomRelayProfile,
-  ManagedEffortMode,
-  ManagedInputMode,
-  ManagedMessage,
-  ManagedModelInfo,
-  ManagedProviderId,
-  ManagedProviderModelsResponse,
-  ManagedProviderPreset,
-  ManagedProviderPublicConfig,
-  ManagedQueuedTask,
-  ManagedQueuedTaskStatus,
-  ManagedQueueSnapshot,
-  ManagedQuestionItem,
-  ManagedQuestionRequest,
-  ManagedRelayProtocol,
-  ManagedScheduleMisfirePolicy,
-  ManagedSessionBudget,
-  ManagedSessionDetail,
-  ManagedSessionEvent,
-  ManagedSessionStatus,
-  ManagedSessionSummary,
-  ManagedTaskPriority,
-  ManagedTaskSchedule,
-  ManagedTaskScheduleStatus,
-  ManagedTaskScheduleType,
-  ManagedToolScreenshot,
-  ManagedToolTrace,
-  ManagedTurnUsage,
-};
+export type { ManagedAgentStatusResponse, ManagedAuthKind, ManagedBuiltinProviderId, ManagedCustomRelayProfile, ManagedEffortMode, ManagedInputMode, ManagedMessage, ManagedModelInfo, ManagedProviderId, ManagedProviderModelsResponse, ManagedProviderPreset, ManagedProviderPublicConfig, ManagedQueuedTask, ManagedQueuedTaskStatus, ManagedQueueSnapshot, ManagedQuestionItem, ManagedQuestionRequest, ManagedRelayProtocol, ManagedScheduleMisfirePolicy, ManagedSessionBudget, ManagedSessionDetail, ManagedSessionEvent, ManagedSessionStatus, ManagedSessionSummary, ManagedTaskPriority, ManagedTaskSchedule, ManagedTaskScheduleStatus, ManagedTaskScheduleType, ManagedToolTrace, ManagedTurnUsage };
 
 export type ManagedProviderEntrySummary = ManagedConfiguredProviderSummary;
 
@@ -150,7 +77,7 @@ export interface ManagedStreamingTurnState {
   lastError?: string | null;
 }
 
-export type ManagedSessionHydrationStatus = 'idle' | 'loading' | 'ready' | 'error';
+type ManagedSessionHydrationStatus = 'idle' | 'loading' | 'ready' | 'error';
 
 export interface ManagedSessionHydrationEntry {
   status: ManagedSessionHydrationStatus;
@@ -460,33 +387,3 @@ export const DEFAULT_MANAGED_PUBLIC_CONFIG: ManagedProviderPublicConfig = {
   oauthConnected: false,
   configuredProviders: {},
 };
-
-export function sumTurnTokens(usage?: ManagedTurnUsage | null): number {
-  if (!usage) return 0;
-  return (
-    Math.max(0, usage.inputTokens ?? 0) +
-    Math.max(0, usage.outputTokens ?? 0) +
-    Math.max(0, usage.cacheReadTokens ?? 0) +
-    Math.max(0, usage.cacheWriteTokens ?? 0) +
-    Math.max(0, usage.reasoningTokens ?? 0)
-  );
-}
-
-export function formatTokenCount(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) return '0';
-  if (tokens >= 1_000_000) {
-    return `${(tokens / 1_000_000).toFixed(tokens >= 10_000_000 ? 1 : 2)}M`;
-  }
-  if (tokens >= 1_000) {
-    return `${(tokens / 1_000).toFixed(tokens >= 100_000 ? 0 : 1)}k`;
-  }
-  return String(Math.round(tokens));
-}
-
-export function formatEstimatedUsd(usd: number): string {
-  if (!Number.isFinite(usd) || usd < 0) return '$0.00';
-  if (usd > 0 && usd < 0.0001) return '<$0.0001';
-  if (usd < 0.01) return `$${usd.toFixed(4)}`;
-  if (usd < 1) return `$${usd.toFixed(3)}`;
-  return `$${usd.toFixed(2)}`;
-}

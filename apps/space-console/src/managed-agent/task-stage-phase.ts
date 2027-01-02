@@ -15,7 +15,7 @@ function isLikelyRawCodeOrEnglishCot(text: string): boolean {
   return false;
 }
 
-export function formatLocalizedToolStepLabel(
+function formatLocalizedToolStepLabel(
   toolNameRaw: string,
   t: (key: string, params?: Record<string, string | number>) => string,
 ): string {
@@ -54,50 +54,6 @@ export function formatLocalizedToolStepLabel(
     return t('taskStage.phaseVerifyingArtifact');
   }
   return t('taskStage.phaseExecutingScript');
-}
-
-export function collapseExecutionFlowSteps(
-  tools: ReadonlyArray<{
-    callId: string;
-    toolName: string;
-    status: 'running' | 'completed' | 'failed';
-  }>,
-  t: (key: string, params?: Record<string, string | number>) => string,
-  maxRows = 5,
-): Array<{
-  key: string;
-  label: string;
-  status: 'running' | 'completed' | 'failed';
-  count: number;
-}> {
-  const collapsed: Array<{
-    key: string;
-    label: string;
-    status: 'running' | 'completed' | 'failed';
-    count: number;
-  }> = [];
-
-  for (const tool of tools) {
-    const label = formatLocalizedToolStepLabel(tool.toolName, t);
-    const prev = collapsed[collapsed.length - 1];
-    if (
-      prev &&
-      prev.status === 'completed' &&
-      tool.status === 'completed' &&
-      prev.label === label
-    ) {
-      prev.count += 1;
-    } else {
-      collapsed.push({
-        key: tool.callId,
-        label,
-        status: tool.status,
-        count: 1,
-      });
-    }
-  }
-
-  return collapsed.slice(-Math.max(1, maxRows));
 }
 
 export function resolveLiveTaskPhaseLabel(

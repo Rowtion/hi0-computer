@@ -78,23 +78,6 @@
 }
 
 /* Shimmer text helper for active working buttons / labels */
-.hi0-shimmer-text {
-  background: linear-gradient(
-    90deg,
-    currentColor 0%,
-    color-mix(in srgb, currentColor 45%, #ffffff) 50%,
-    currentColor 100%
-  ) 0 0 / 220% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .hi0-shimmer-text {
-    animation: hi0-text-shimmer 1.4s linear infinite;
-  }
-}
 
 @keyframes hi0-text-shimmer {
   to {

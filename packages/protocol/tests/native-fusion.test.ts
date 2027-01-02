@@ -25,7 +25,7 @@ test('normalizeFusionPanelTab defaults to works (Assets Home) and supports chat'
   assert.equal(normalizeFusionPanelTab(' CHAT '), 'chat');
 });
 
-test('resolveFusionRoute parses orb, browser, wayland, panel, and dedicated settings routes', () => {
+test('resolveFusionRoute parses canonical orb, computer, panel, and settings routes and converges legacy shims', () => {
   assert.equal(resolveFusionRoute(''), null);
   assert.equal(resolveFusionRoute('?artifact=abc'), null);
   assert.equal(resolveFusionRoute('?fusion=invalid'), null);
@@ -39,11 +39,10 @@ test('resolveFusionRoute parses orb, browser, wayland, panel, and dedicated sett
     corner: 'top-left',
   });
   assert.deepEqual(resolveFusionRoute('?fusion=browser'), {
-    mode: 'browser',
+    mode: 'computer',
   });
   assert.deepEqual(resolveFusionRoute('?fusion=wayland&surface=foot-1'), {
-    mode: 'wayland',
-    surfaceKey: 'foot-1',
+    mode: 'computer',
   });
   assert.deepEqual(resolveFusionRoute('?fusion=computer'), {
     mode: 'computer',

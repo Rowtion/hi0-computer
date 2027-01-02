@@ -202,15 +202,6 @@ export function createEscapeStack(
 const defaultEscapeStack = createEscapeStack();
 
 /**
- * Programmatically dispatches an Escape dismissal through the shared stack,
- * applying the same priority ordering and Radix popper/dialog guards as
- * host `keydown` events (e.g. for Escape forwarded from embedded iframes).
- */
-export function dispatchEscape(ev?: KeyboardEvent): boolean {
-  return defaultEscapeStack.dispatch(ev);
-}
-
-/**
  * Returns true if any currently active Escape layer has a strictly higher
  * priority than `priority`, allowing Radix Dialogs to yield Escape to the
  * top-most non-Radix or higher-priority overlay managed by `escape-stack`.

@@ -735,6 +735,6 @@ window.__getSnapshot = () => {
       }
     }
     await vite.close();
-    rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

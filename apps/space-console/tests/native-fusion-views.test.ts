@@ -90,23 +90,12 @@ test('Native Fusion views reuse real Space Console components with zero parallel
     'FusionOrbApp must suppress duplicate takeover capsule when already in HUMAN_TAKEOVER',
   );
 
-  const classicAppSrc = readRepoFile('apps/space-console/src/App.tsx');
   assert.match(
-    classicAppSrc,
-    /desktopCustom\.widgets\.filter\(\(w\) => w\.kind === 'artifact-card' \|\| w\.kind === 'intelligent-ui'\)/,
-    'Classic App.tsx must silence default ambient fake desktop widget presets (clock-card / system-stats / quick-apps)',
+    computerSrc,
+    /hi0-mcp-console-ready/,
+    'FusionComputerApp must complete MCP embedded side-pane handshake for /embed-desktop',
   );
-
-  const browserSrc = readRepoFile('apps/space-console/src/fusion/FusionBrowserApp.tsx');
-  assert.match(browserSrc, /HostBrowserViewport/);
-  assert.match(browserSrc, /passivePreview=\{false\}/);
-  assert.match(browserSrc, /data-ai-active=/);
-  assert.match(browserSrc, /\/api\/control\/takeover/);
-  assert.match(browserSrc, /isComposing/);
-
-  const waylandSrc = readRepoFile('apps/space-console/src/fusion/FusionWaylandApp.tsx');
-  assert.match(waylandSrc, /subscribedSurfaces=/);
-  assert.match(waylandSrc, /data-ai-active=/);
+  assert.match(computerSrc, /hi0-mcp-host-context/);
 
   const panelSrc = readRepoFile('apps/space-console/src/fusion/FusionPanelApp.tsx');
   assert.match(panelSrc, /Hi0ImPanel/);
@@ -339,18 +328,23 @@ test('fusion.* i18n keys exist symmetrically in en and zh-Hans locales with zero
   }
 });
 
-test('main.tsx routes ?fusion=* into Native Fusion while preserving classic desktop default', () => {
+test('main.tsx routes exclusively into canonical Native Fusion views and StandaloneArtifactViewer', () => {
   const mainTsx = readRepoFile('apps/space-console/src/main.tsx');
   assert.match(mainTsx, /resolveFusionRoute/);
+  assert.match(mainTsx, /StandaloneArtifactViewer/);
   assert.match(mainTsx, /FusionOrbApp/);
-  assert.match(mainTsx, /FusionBrowserApp/);
-  assert.match(mainTsx, /FusionWaylandApp/);
   assert.match(mainTsx, /FusionComputerApp/);
   assert.match(mainTsx, /FusionPanelApp/);
   assert.match(mainTsx, /FusionSettingsApp/);
+  assert.doesNotMatch(
+    mainTsx,
+    /\b(Hi0CraftLab|FusionBrowserApp|FusionWaylandApp)\b|from '\.\/App'/,
+  );
   assert.equal(resolveFusionRoute(''), null);
   assert.equal(resolveFusionRoute('?fusion=orb')?.mode, 'orb');
   assert.equal(resolveFusionRoute('?fusion=computer')?.mode, 'computer');
+  assert.equal(resolveFusionRoute('?fusion=browser')?.mode, 'computer');
+  assert.equal(resolveFusionRoute('?fusion=wayland&surface=foot')?.mode, 'computer');
   assert.equal(resolveFusionRoute('?fusion=settings')?.mode, 'settings');
 });
 
@@ -617,4 +611,17 @@ test('fusion.* i18n interpolation placeholders stay symmetrical across en and zh
       `mismatched interpolation placeholders for ${key}`,
     );
   }
+});
+
+test('Scoped SurfaceErrorBoundary and unconfigured FusionSettingsApp models auto-focus invariants hold', () => {
+  const iuiSrc = readRepoFile('apps/space-console/src/managed-agent/IntelligentUiRenderer.tsx');
+  assert.match(iuiSrc, /import \{ SurfaceErrorBoundary \} from '\.\.\/components\/SurfaceErrorBoundary'/);
+  assert.match(iuiSrc, /<SurfaceErrorBoundary[\s\S]*?resetKey=\{resetKey\}[\s\S]*?fallback=\{props\.fallback\}/);
+
+  const cardSrc = readRepoFile('apps/space-console/src/components/SpatialDeliverableCard.tsx');
+  assert.match(cardSrc, /<IntelligentUiRenderer[\s\S]*?titleOverride=\{resolvedTitle\}/);
+
+  const settingsSrc = readRepoFile('apps/space-console/src/fusion/FusionSettingsApp.tsx');
+  assert.match(settingsSrc, /hubStatus\.needsOnboardingReset && !hasExplicitSectionParam\(\)/);
+  assert.match(settingsSrc, /setSection\('models'\)/);
 });

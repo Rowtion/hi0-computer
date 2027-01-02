@@ -99,57 +99,6 @@ test('Arc Input, Textarea, and PasswordField wire description and error to aria-
   assert.match(passwordHtml, /<span id="slack-xapp-error"[^>]*role="alert">Enter a valid Slack App Token starting with xapp-\.<\/span>/);
 });
 
-test('ManagedQueueScheduleView binds per-field errors, persistent cron/timezone descriptions, noValidate forms, focus refs, and keeps top banner for lastError only', async () => {
-  const { ManagedQueueScheduleView } = await import('../src/native-apps/ManagedQueueScheduleView');
-  const { I18nProvider, setLocale } = await import('../src/i18n');
-  await setLocale('en', { persist: false });
-
-  const html = renderToStaticMarkup(
-    React.createElement(
-      I18nProvider,
-      null,
-      React.createElement(ManagedQueueScheduleView, {
-        queuedTasks: [],
-        schedules: [],
-        blockedByHumanLock: false,
-        lastError: 'Backend queue unavailable',
-        onRefresh: async () => undefined,
-        onEnqueueTask: async () => null,
-        onUpdateQueuedTask: async () => null,
-        onDeleteQueuedTask: async () => false,
-        onCreateSchedule: async () => null,
-        onUpdateSchedule: async () => null,
-        onDeleteSchedule: async () => false,
-      }),
-    ),
-  );
-  assert.match(html, /<form class="hi0-qs-form" novalidate=""/i);
-  assert.match(html, /<label[^>]*>Task prompt<\/label>/);
-  assert.match(html, /<textarea[^>]*required=""/);
-  assert.match(html, /role="alert"[^>]*>.*Backend queue unavailable/);
-
-  const src = readFileSync(
-    resolve(consoleRoot, 'src/native-apps/ManagedQueueScheduleView.tsx'),
-    'utf8',
-  );
-  assert.doesNotMatch(src, /\bformError\b/, 'Single-string formError banner must be replaced with per-field errors');
-  assert.match(src, /<form className="hi0-qs-form" noValidate onSubmit=\{[\s\S]*handleEnqueueSubmit/);
-  assert.match(src, /<form className="hi0-qs-form" noValidate onSubmit=\{[\s\S]*handleScheduleSubmit/);
-  assert.match(src, /error=\{queueErrors\.prompt\}/);
-  assert.match(src, /error=\{queueErrors\.runAt\}/);
-  assert.match(src, /error=\{scheduleErrors\.prompt\}/);
-  assert.match(src, /error=\{scheduleErrors\.cron\}/);
-  assert.match(src, /error=\{scheduleErrors\.runAt\}/);
-  assert.match(src, /description=\{t\('activity\.queue\.scheduleForm\.cronHint'\)\}/);
-  assert.match(src, /description=\{t\('activity\.queue\.scheduleForm\.timezoneHint'\)\}/);
-  assert.match(src, /queuePromptRef\.current\?\.focus\(\)/);
-  assert.match(src, /queueRunAtRef\.current\?\.focus\(\)/);
-  assert.match(src, /schedPromptRef\.current\?\.focus\(\)/);
-  assert.match(src, /schedCronRef\.current\?\.focus\(\)/);
-  assert.match(src, /schedRunAtRef\.current\?\.focus\(\)/);
-  assert.match(src, /\{lastError \? \(/);
-});
-
 test('ConnectorsSettingsSection keeps Save buttons actionable and wires required, description, per-field error, and focus refs for GitHub manual, Slack, and Telegram', () => {
   const src = readFileSync(
     resolve(consoleRoot, 'src/settings/ConnectorsSettingsSection.tsx'),

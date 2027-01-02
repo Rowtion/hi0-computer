@@ -27,7 +27,7 @@ interface SavedProxySnapshot {
   proxyUsername: string;
 }
 
-export interface NetworkProxyDraftActions {
+interface NetworkProxyDraftActions {
   save: () => Promise<boolean>;
   discard: () => void;
 }

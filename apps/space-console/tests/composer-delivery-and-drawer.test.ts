@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
-import { dirname, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
@@ -21,9 +18,6 @@ export async function load(url, context, nextLoad) {
 }
 `;
 register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').toString('base64')}`);
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const consoleRoot = resolve(__dirname, '..');
 
 function makeSession(overrides: Record<string, unknown> = {}) {
   return {
@@ -117,144 +111,6 @@ test('Hi0ImPanel retains and renders image-only user turns with attachment badge
   assert.match(html, /1 image/);
   assert.match(html, /2 images/);
   assert.match(html, /Check these two screenshots/);
-});
-
-test('RightCompanionDrawer keeps Hi0ImPanel mounted when closed using InertLayer (inert + aria-hidden) and App keeps drawer mounted after first open', async () => {
-  const { RightCompanionDrawer } = await import('../src/managed-agent/RightCompanionDrawer.js');
-  const { I18nProvider } = await import('../src/i18n/index.js');
-
-  const closedHtml = renderToStaticMarkup(
-    React.createElement(
-      I18nProvider,
-      null,
-      React.createElement(RightCompanionDrawer, {
-        visible: true,
-        open: false,
-        configured: true,
-        session: makeSession(),
-        streaming: null,
-        onOpenChange: () => undefined,
-        onSendPrompt: async () => null,
-        onCancel: () => undefined,
-        onAnswerQuestion: () => undefined,
-      }),
-    ),
-  );
-
-  assert.match(closedHtml, /data-open="false"/);
-  assert.match(closedHtml, /\binert=""/, 'Closed companion drawer must be inert');
-  assert.match(closedHtml, /aria-hidden="true"/, 'Closed companion drawer must be aria-hidden');
-  assert.match(
-    closedHtml,
-    /data-im-panel="true"/,
-    'Hi0ImPanel must remain mounted inside the closed drawer so unsent drafts survive toggle',
-  );
-
-  const drawerSrc = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/RightCompanionDrawer.tsx'),
-    'utf8',
-  );
-  assert.match(
-    drawerSrc,
-    /useManagedSessionStreaming\(\s*open && streaming === undefined/,
-    'useManagedSessionStreaming must stay inactive while drawer is closed',
-  );
-
-  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  assert.match(
-    appSrc,
-    /companionDrawerOpen \|\| companionDrawerMounted/,
-    'App.tsx must keep RightCompanionDrawer mounted after first open',
-  );
-});
-
-test('ManagedSessionDetailView renders lastError while session is running (not gated on session.status === error)', async () => {
-  const { ManagedSessionDetailView } = await import(
-    '../src/managed-agent/ManagedSessionDetailView.js'
-  );
-  const { I18nProvider } = await import('../src/i18n/index.js');
-
-  const html = renderToStaticMarkup(
-    React.createElement(
-      I18nProvider,
-      null,
-      React.createElement(ManagedSessionDetailView, {
-        configured: true,
-        session: makeSession({
-          id: 'task_running_1',
-          sessionKind: 'task',
-          desktopSlot: 1,
-          status: 'running',
-          messages: [
-            {
-              id: 'u1',
-              sessionId: 'task_running_1',
-              role: 'user',
-              text: 'Build the dashboard',
-              createdAt: 1_766_000_000_000,
-            },
-          ],
-        }),
-        streaming: null,
-        lastError: 'Steer failed: HTTP 503',
-        onCreateSession: () => undefined,
-        onDeleteSession: () => undefined,
-        onSendPrompt: async () => null,
-        onSteer: async () => false,
-        onCancel: () => undefined,
-        onAnswerQuestion: () => undefined,
-      }),
-    ),
-  );
-
-  assert.match(html, /Steer failed: HTTP 503/);
-  assert.match(html, /role="alert"/);
-});
-
-test('Composers await delivery confirmation before clearing drafts/attachments and SpiritOrbDock drops 180ms fake delivery timer', () => {
-  const imSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/Hi0ImPanel.tsx'), 'utf8');
-  assert.match(
-    imSrc,
-    /const result = await onSendPrompt\([\s\S]*?if \(result != null && result !== false\)\s*\{\s*setDraft\(''\);\s*setPendingImages\(\[\]\);/,
-    'Hi0ImComposer.handleSend must clear draft and pendingImages only after non-null/non-false onSendPrompt resolution',
-  );
-  assert.match(
-    imSrc,
-    /companionDrawer\.pasteLimitNotice/,
-    'Hi0ImComposer.handlePaste must surface a notice when exceeding the 4-image limit',
-  );
-  assert.match(
-    imSrc,
-    /companionDrawer\.pasteDecodeErrorNotice/,
-    'Hi0ImComposer.handlePaste must surface a notice when pasted images fail to decode',
-  );
-
-  const detailSrc = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'),
-    'utf8',
-  );
-  assert.match(
-    detailSrc,
-    /await onSteer\(clean, session\.id\)[\s\S]*?await onSendPrompt\(clean, 'followup', session\.id\)[\s\S]*?if \(result !== false && result != null\)\s*\{\s*setDraft\(''\);/,
-    'ManagedSessionDetailView running submit must preserve draft when onSteer or onSendPrompt fails',
-  );
-  assert.match(
-    detailSrc,
-    /const result = await onSendPrompt\([\s\S]*?if \(result !== false && result != null\)\s*\{\s*setDraft\(''\);\s*clearAttachments\(\);/,
-    'ManagedSessionDetailView idle submit must preserve draft and attachments on failure',
-  );
-
-  const orbSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'), 'utf8');
-  assert.doesNotMatch(
-    orbSrc,
-    /sentBubbleDeliveredTimerRef/,
-    'SpiritOrbDock must not fake sentBubble.delivered on a 180ms timer',
-  );
-  assert.match(
-    orbSrc,
-    /const result = await onSendPrompt\([\s\S]*?delivered = result != null && result !== false;[\s\S]*?if \(!delivered\)[\s\S]*?setDraft\(''\);\s*clearAttachments\(\);\s*setPendingSnippets\(\[\]\);/,
-    'SpiritOrbDock.submitWithMode must confirm delivery before clearing draft/attachments/snippets',
-  );
 });
 
 test('steerManagedSession captures HTTP and network errors in lastError and clears on success', async () => {

@@ -20,7 +20,7 @@ export const WINDOW_RESIZE_STEP = 64;
 
 export type WindowSizePreset = 'compact' | 'medium' | 'large';
 
-export const WINDOW_SIZE_PRESETS: Record<WindowSizePreset, { width: number; height: number }> = {
+const WINDOW_SIZE_PRESETS: Record<WindowSizePreset, { width: number; height: number }> = {
   compact: { width: 640, height: 480 },
   medium: { width: 960, height: 680 },
   large: { width: 1280, height: 820 },

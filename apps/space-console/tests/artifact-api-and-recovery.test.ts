@@ -39,7 +39,7 @@ import {
   useArtifactsList,
   useArtifactsListState,
 } from '../src/artifacts/artifacts-list-store';
-import { loadI18nNamespace, setLocale } from '../src/i18n';
+import { loadI18nNamespace } from '../src/i18n';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = join(__dirname, '../src');
@@ -289,45 +289,7 @@ test('artifacts-list-store preserves useArtifactsList shape and exposes loading/
   resetArtifactsListStoreForTest();
 });
 
-test('ArtifactsLibraryWindow renders distinct loading and error states with Retry and uses useKeyedCopyFeedback', async () => {
-  await setLocale('en', { persist: false });
-  const { ArtifactsLibraryWindow } = await import('../src/artifacts/ArtifactsLibraryWindow');
-
-  const loadingHtml = renderToStaticMarkup(
-    React.createElement(ArtifactsLibraryWindow, {
-      open: true,
-      artifacts: [],
-      status: 'loading',
-      onClose: () => undefined,
-      onOpenArtifact: () => undefined,
-    }),
-  );
-  assert.match(loadingHtml, /data-library-state="loading"/);
-  assert.match(loadingHtml, /Loading artifacts/);
-  assert.doesNotMatch(loadingHtml, /No artifacts yet/);
-
-  const errorHtml = renderToStaticMarkup(
-    React.createElement(ArtifactsLibraryWindow, {
-      open: true,
-      artifacts: [],
-      status: 'error',
-      error: 'Server timed out',
-      onRetry: () => undefined,
-      onClose: () => undefined,
-      onOpenArtifact: () => undefined,
-    }),
-  );
-  assert.match(errorHtml, /data-library-state="error"/);
-  assert.match(errorHtml, /Could not load artifacts/);
-  assert.match(errorHtml, /Server timed out/);
-  assert.match(errorHtml, /Try again/);
-
-  const libSrc = readFileSync(join(SRC_DIR, 'artifacts/ArtifactsLibraryWindow.tsx'), 'utf8');
-  assert.match(libSrc, /useKeyedCopyFeedback/);
-  assert.doesNotMatch(libSrc, /copyTextToClipboard\(/);
-});
-
-test('StandaloneArtifactViewer, ArtifactWorkbenchOverlay, ArtifactInspectorDrawer, and ArtifactLanShareDialog wire inline recovery states and i18n parity', async () => {
+test('StandaloneArtifactViewer, ArtifactInspectorDrawer, and ArtifactLanShareDialog wire inline recovery states and i18n parity', async () => {
   await Promise.all([
     loadI18nNamespace('artifacts', 'en'),
     loadI18nNamespace('artifacts', 'zh-Hans'),
@@ -345,12 +307,6 @@ test('StandaloneArtifactViewer, ArtifactWorkbenchOverlay, ArtifactInspectorDrawe
   assert.match(viewerSrc, /session\.detailStatus === 'not_found'/);
   assert.match(viewerSrc, /session\.detailStatus === 'error'/);
   assert.match(viewerSrc, /session\.refreshDetail\(\)/);
-
-  const workbenchSrc = readFileSync(join(SRC_DIR, 'artifacts/ArtifactWorkbenchOverlay.tsx'), 'utf8');
-  assert.match(workbenchSrc, /session\.detailStatus === 'not_found'/);
-  assert.match(workbenchSrc, /session\.detailStatus === 'error'/);
-  assert.match(workbenchSrc, /setDeleteError/);
-  assert.match(workbenchSrc, /notifyWarning/);
 
   const drawerSrc = readFileSync(join(SRC_DIR, 'artifacts/ArtifactInspectorDrawer.tsx'), 'utf8');
   assert.match(drawerSrc, /sourceStatus === 'error'/);

@@ -8,19 +8,14 @@ export type FusionCorner = 'bottom-right' | 'bottom-left' | 'top-left' | 'top-ri
 
 export type FusionWindowKind =
   | 'artifact'
-  | 'browser'
-  | 'wayland'
   | 'computer'
   | 'panel'
-  | 'settings'
-  | 'classic';
+  | 'settings';
 
 export type FusionPanelTab = 'works' | 'chat';
 
 export type FusionRoute =
   | { mode: 'orb'; corner: FusionCorner }
-  | { mode: 'browser' }
-  | { mode: 'wayland'; surfaceKey: string }
   | { mode: 'computer' }
   | { mode: 'panel'; tab: FusionPanelTab }
   | { mode: 'settings' };
@@ -86,7 +81,6 @@ export interface FusionNativeBridge {
   openSettingsWindow: () => void;
   hideOrbToStandby: () => void;
   showOrbContextMenu: (payload: FusionOrbContextMenuPayload) => void;
-  openClassicDesktop: () => void;
   focusOrbComposer: () => void;
   blurOrbComposer: () => void;
   setWakeWordEnabled?: (enabled: boolean) => void;
@@ -113,8 +107,9 @@ export function normalizeFusionPanelTab(raw: string | null | undefined): FusionP
 }
 
 /**
- * Parse `?fusion=<orb|browser|wayland|computer|panel|settings>` query params into a discriminated union route.
- * Returns `null` when classic full Space Console should mount.
+ * Parse `?fusion=<orb|computer|panel|settings>` query params into a discriminated union route.
+ * Legacy `?fusion=browser` and `?fusion=wayland` aliases converge onto `{ mode: 'computer' }`.
+ * Returns `null` when no `fusion` route is specified.
  */
 export function resolveFusionRoute(search: string): FusionRoute | null {
   if (!search) return null;
@@ -124,14 +119,7 @@ export function resolveFusionRoute(search: string): FusionRoute | null {
     if (mode === 'orb') {
       return { mode: 'orb', corner: normalizeFusionCorner(params.get('corner')) };
     }
-    if (mode === 'browser') {
-      return { mode: 'browser' };
-    }
-    if (mode === 'wayland') {
-      const surfaceKey = (params.get('surface') ?? '').trim();
-      return { mode: 'wayland', surfaceKey };
-    }
-    if (mode === 'computer') {
+    if (mode === 'computer' || mode === 'browser' || mode === 'wayland') {
       return { mode: 'computer' };
     }
     if (mode === 'panel') {

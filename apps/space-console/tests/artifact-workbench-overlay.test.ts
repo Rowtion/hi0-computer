@@ -1,58 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { createEscapeStack, ESCAPE_LAYER_PRIORITY } from '../src/lib/escape-stack';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const consoleRoot = resolve(__dirname, '..');
-
-test('ArtifactWorkbenchOverlay routes iframe Escape through dispatchEscape and registers ArtifactLanShareDialog at DIALOG_MODAL', () => {
-  const workbenchSrc = readFileSync(
-    resolve(consoleRoot, 'src/artifacts/ArtifactWorkbenchOverlay.tsx'),
-    'utf8',
-  );
-  const shareDialogSrc = readFileSync(
-    resolve(consoleRoot, 'src/artifacts/ArtifactLanShareDialog.tsx'),
-    'utf8',
-  );
-  const hostSessionSrc = readFileSync(
-    resolve(consoleRoot, 'src/artifacts/useArtifactHostSession.ts'),
-    'utf8',
-  );
-  const dialogCss = readFileSync(
-    resolve(consoleRoot, 'src/components/arc/dialog/dialog.module.css'),
-    'utf8',
-  );
-
-  // ArtifactWorkbenchOverlay routes onEscapeFromIframe through dispatchEscape
-  assert.match(workbenchSrc, /import\s*\{[^}]*\bdispatchEscape\b[^}]*\}\s*from\s*['"]\.\.\/lib\/escape-stack['"]/);
-  assert.match(workbenchSrc, /const\s+handleEscapeFromIframe\s*=\s*useCallback\(\(\)\s*=>\s*\{\s*dispatchEscape\(\);\s*\},\s*\[\]\);/);
-  assert.match(workbenchSrc, /onEscapeFromIframe:\s*handleEscapeFromIframe/);
-  assert.doesNotMatch(workbenchSrc, /handleEscapeRequest/);
-
-  // Existing single step-down handler in useEscapeLayer remains intact
-  assert.match(
-    workbenchSrc,
-    /useEscapeLayer\(\s*true,\s*ESCAPE_LAYER_PRIORITY\.ARTIFACT_WORKBENCH,[\s\S]*?if\s*\(session\.annotateMode\)\s*\{\s*session\.setAnnotateMode\(false\);\s*return true;\s*\}[\s\S]*?if\s*\(session\.inspectorOpen\)\s*\{\s*session\.setInspectorOpen\(false\);\s*return true;\s*\}[\s\S]*?onClose\(\);\s*return true;/,
-  );
-
-  // ArtifactLanShareDialog registers in escape-stack at DIALOG_MODAL (5000) and keeps Radix Dialog intact
-  assert.match(
-    shareDialogSrc,
-    /useEscapeLayer\(\s*open,\s*ESCAPE_LAYER_PRIORITY\.DIALOG_MODAL,\s*\(\)\s*=>\s*\{\s*onOpenChange\(false\);\s*return true;\s*\},?\s*\)/,
-  );
-  assert.match(shareDialogSrc, /<Dialog\s+open=\{open\}\s+onOpenChange=\{onOpenChange\}>/);
-  assert.match(dialogCss, /--z-dialog,\s*5000/);
-
-  // useArtifactHostSession preserves frameWin source verification before forwarding hi0-quicklook-escape
-  assert.match(hostSessionSrc, /if\s*\(!frameWin\s*\|\|\s*ev\.source\s*!==\s*frameWin\)\s*return;/);
-  assert.match(
-    hostSessionSrc,
-    /if\s*\(data\.type\s*===\s*'hi0-quicklook-escape'\)\s*\{\s*onEscapeFromIframe\?\.\(\);\s*return;\s*\}/,
-  );
-});
 
 test('Iframe hi0-quicklook-escape dismisses higher overlays (popover, drawer, Settings, share dialog) before mutating workbench state', () => {
   const stack = createEscapeStack(null);

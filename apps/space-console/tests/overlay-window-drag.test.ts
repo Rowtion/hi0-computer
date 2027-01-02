@@ -127,42 +127,6 @@ test('console.css enables .hi0-overlay-drag-strip only on macOS/Windows shells a
   );
 });
 
-test('Activity window renders inside draggable SystemWindow and removes inert -webkit-app-region: drag', () => {
-  const actTsx = readFileSync(resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'), 'utf8');
-  const actCss = readFileSync(resolve(consoleRoot, 'src/native-apps/hi0-activity.css'), 'utf8');
-
-  assert.match(actTsx, /<SystemWindow\b/, 'NativeAppManager must render inside SystemWindow');
-  assert.doesNotMatch(
-    actCss,
-    /-webkit-app-region:\s*drag\b/,
-    'hi0-activity.css must not contain inert -webkit-app-region: drag',
-  );
-});
-
-test('Launcher and Agent Control shield mount OverlayDragStrip while system apps use non-blocking SystemWindow', () => {
-  const qlSrc = readFileSync(resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'), 'utf8');
-  const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
-  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-
-  assert.match(qlSrc, /<SystemWindow\b/, 'SpaceQuickLookOverlay must run inside SystemWindow');
-  assert.match(settingsSrc, /<SystemWindow\b/, 'SettingsModal must run inside SystemWindow');
-  assert.doesNotMatch(
-    settingsSrc,
-    /createPortal\(<OverlayDragStrip/,
-    'SettingsModal must not duplicate OverlayDragStrip via a separate createPortal',
-  );
-  assert.match(
-    appSrc,
-    /className="hi0-agent-control-shield"[\s\S]*?<OverlayDragStrip\s+zIndex=\{4240\}\s*\/>/,
-    'App.tsx must mount OverlayDragStrip at zIndex 4240 inside .hi0-agent-control-shield (below Dynamic Island 4250)',
-  );
-  assert.match(
-    appSrc,
-    /className="hi0-launcher"[\s\S]*?<OverlayDragStrip\s*\/>/,
-    'App.tsx must mount OverlayDragStrip inside .hi0-launcher',
-  );
-});
-
 test('Shared DialogContent mounts OverlayDragStrip when showOverlay is true and ignores drag-strip pointerDownOutside', () => {
   const dialogSrc = readFileSync(resolve(consoleRoot, 'src/components/arc/dialog/dialog.tsx'), 'utf8');
 
@@ -288,60 +252,4 @@ test('OverlayDragStrip stops propagation on pointerDown, mouseDown, click, and d
   } finally {
     (globalThis as { window?: unknown }).window = prevWindow;
   }
-});
-
-test('Artifact Workbench and Artifacts Library use SystemWindow while Mission Control mounts OverlayDragStrip with safe z-index', () => {
-  const workbenchTsx = readFileSync(
-    resolve(consoleRoot, 'src/artifacts/ArtifactWorkbenchOverlay.tsx'),
-    'utf8',
-  );
-  const libraryTsx = readFileSync(
-    resolve(consoleRoot, 'src/artifacts/ArtifactsLibraryWindow.tsx'),
-    'utf8',
-  );
-  const missionTsx = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/Hi0WorkspaceStrip.tsx'),
-    'utf8',
-  );
-  const missionCss = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/hi0-workspace-strip.css'),
-    'utf8',
-  );
-
-  // Artifact Workbench and Artifacts Library run as non-blocking desktop SystemWindows
-  // so ShellWindowChrome's top host drag strip stays directly unobstructed.
-  assert.match(workbenchTsx, /<SystemWindow\b/, 'ArtifactWorkbenchOverlay must use SystemWindow');
-  assert.doesNotMatch(
-    workbenchTsx,
-    /startWindowDrag/,
-    'ArtifactWorkbenchOverlay must not attach custom startWindowDrag listeners',
-  );
-  assert.match(libraryTsx, /<SystemWindow\b/, 'ArtifactsLibraryWindow must use SystemWindow');
-  assert.doesNotMatch(
-    libraryTsx,
-    /startWindowDrag/,
-    'ArtifactsLibraryWindow must not attach custom startWindowDrag listeners',
-  );
-
-  // Mission Control: backdrop 4575, strip 4576 (below Windows caption controls 6200)
-  assert.match(
-    missionCss,
-    /\.hi0-mission-backdrop\s*\{[^}]*z-index:\s*4575;/s,
-    '.hi0-mission-backdrop must remain at z-index 4575',
-  );
-  assert.match(
-    missionTsx,
-    /className="hi0-mission-backdrop"[\s\S]*?<OverlayDragStrip\s+zIndex=\{4576\}\s*\/>/,
-    'Hi0WorkspaceStrip must mount <OverlayDragStrip zIndex={4576} /> inside .hi0-mission-backdrop',
-  );
-  assert.doesNotMatch(
-    missionTsx,
-    /startWindowDrag/,
-    'Hi0WorkspaceStrip must rely on shared OverlayDragStrip instead of custom startWindowDrag listeners',
-  );
-  assert.match(
-    missionCss,
-    /\.hi0-mission-band\s*\{[^}]*padding:\s*calc\(20px\s*\+\s*var\(--hi0-shell-safe-top,\s*0px\)\)/s,
-    '.hi0-mission-band must reserve unified --hi0-shell-safe-top drag clearance across macOS and Windows windowed modes',
-  );
 });

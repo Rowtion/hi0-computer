@@ -2,7 +2,7 @@ import './live-voice-overlays.css';
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useReducedMotion } from 'motion/react';
-import type { SpiritOrbAnchor } from './SpiritOrbDock';
+import type { SpiritOrbAnchor } from './spirit-orb-geometry';
 import type { LiveVoiceLevelChannel, LiveVoiceStatus } from './live-voice-preferences';
 import {
   buildGlslFbm,

@@ -137,8 +137,6 @@ import {
   useSpatialDeliverables,
 } from './managed-agent/spatial-deliverable-store';
 
-export type RuntimeAppId = string;
-
 interface RendererStats {
   webgl: number;
   canvas2d: number;
@@ -177,7 +175,7 @@ interface SpatialStageWindowItem {
   isNewTab?: boolean;
 }
 
-export interface ActiveBrowserCanvasSummary {
+interface ActiveBrowserCanvasSummary {
   tabCount: number;
   minimized: boolean;
   stageVisible: boolean;

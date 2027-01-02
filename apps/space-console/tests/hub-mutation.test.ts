@@ -11,7 +11,6 @@ import {
   resetManagedAgentStoreForTest,
   sendManagedPrompt,
 } from '../src/managed-agent/useManagedAgent';
-import { t } from '../src/i18n';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
@@ -278,62 +277,6 @@ test('answerManagedQuestionWithResult records lastError on HTTP/ok:false/network
     );
   } finally {
     resetManagedAgentStoreForTest();
-  }
-});
-
-test('ConnectorsSettingsSection, NeedsYouTray, ManagedQuestionCard, App, and SpatialTaskWindowCard wire shared mutation rollback and inline error feedback', () => {
-  const connectorsSrc = readFileSync(
-    resolve(consoleRoot, 'src/settings/ConnectorsSettingsSection.tsx'),
-    'utf8',
-  );
-  // Policy toggle snapshots previousPolicy and rolls back on !result.ok
-  assert.match(connectorsSrc, /const previousPolicy = policy;/);
-  assert.match(connectorsSrc, /setPolicy\(previousPolicy\);/);
-  // All 5 connector mutations route through hubMutate
-  const hubMutateCalls = connectorsSrc.match(/await hubMutate\b/g) ?? [];
-  assert.ok(
-    hubMutateCalls.length >= 5,
-    `Expected >= 5 hubMutate calls in ConnectorsSettingsSection.tsx, found ${hubMutateCalls.length}`,
-  );
-  // Approval row renders inline Alert
-  assert.match(connectorsSrc, /approvalErrors\[item\.id\]/);
-
-  const traySrc = readFileSync(
-    resolve(consoleRoot, 'src/agent-island/NeedsYouTray.tsx'),
-    'utf8',
-  );
-  assert.match(traySrc, /normalizeMutationOutcome/);
-  assert.match(traySrc, /if \(!outcome\.ok\) \{\s*setQuestionError\(outcome\.error\);\s*return;\s*\}/);
-  assert.match(traySrc, /<Alert[\s\S]*?title=\{questionError\}/);
-  assert.match(traySrc, /<Alert[\s\S]*?title=\{cardError\}/);
-  assert.match(traySrc, /isTrustedPhysicalEvent\(ev\)/);
-
-  const qCardSrc = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/ManagedQuestionCard.tsx'),
-    'utf8',
-  );
-  assert.match(qCardSrc, /normalizeMutationOutcome/);
-  assert.match(qCardSrc, /<Alert[\s\S]*?title=\{errorMessage\}/);
-
-  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  assert.match(appSrc, /pendingApprovals:\s*approvalsState\.pendingApprovals/);
-  assert.match(appSrc, /onDecideApproval:\s*handleDecideApproval/);
-  assert.match(appSrc, /decideApprovalWithResult\(/);
-
-  const spatialSrc = readFileSync(
-    resolve(consoleRoot, 'src/components/SpatialTaskWindowCard.tsx'),
-    'utf8',
-  );
-  assert.match(spatialSrc, /decidingApprovalId=\{task\.decidingApprovalId \?\? null\}/);
-  assert.match(spatialSrc, /pendingApprovals=\{task\.pendingApprovals \?\? \[\]\}/);
-  assert.match(spatialSrc, /onDecideApproval=\{task\.onDecideApproval\}/);
-
-  // Verify localized fallback strings resolve in both locales
-  for (const locale of ['en', 'zh-Hans'] as const) {
-    assert.ok(t('settings.connectors.disconnectError', undefined, locale).trim().length > 0);
-    assert.ok(t('settings.connectors.approvals.decideError', undefined, locale).trim().length > 0);
-    assert.ok(t('managed.question.submitError', undefined, locale).trim().length > 0);
-    assert.ok(t('drawer.needsYou.approvalError', undefined, locale).trim().length > 0);
   }
 });
 
